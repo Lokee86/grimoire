@@ -1,8 +1,9 @@
+use super::ast::Span;
 use crate::adapters::rust::model::Context;
 use crate::adapters::rust::paths::span_value;
-use proc_macro2::Span;
 
 pub(crate) fn finalize(context: &mut Context) {
+    super::resolve::index_symbols(context);
     crate::adapters::rust::imports::resolve_all(context);
     crate::adapters::rust::implementations::finalize(context);
     crate::adapters::rust::semantic::analyze(context);

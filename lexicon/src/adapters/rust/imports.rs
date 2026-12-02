@@ -1,13 +1,10 @@
+use super::ast::{Ast, NodeRef};
+use super::declarations::{item_expression, item_span};
 use crate::adapters::rust::dependencies::dependency_attributes;
 use crate::adapters::rust::model::{Context, PendingImport};
 use crate::adapters::rust::paths::{span_start, span_value};
 use crate::adapters::rust::resolve;
-use crate::adapters::rust::syntax::normalized_tokens;
-use quote::ToTokens;
-use syn::UseTree;
-use syn::spanned::Spanned;
 
-#[derive(Clone)]
 struct Binding {
     path: String,
     alias: Option<String>,
@@ -16,17 +13,22 @@ struct Binding {
 
 pub(crate) fn record(
     context: &mut Context,
-    item: &syn::ItemUse,
+    item: Ast<'_>,
     owner: &str,
     module: &str,
     crate_qn: &str,
     source: &crate::adapters::rust::model::SourceFile,
 ) {
-    let expression = item.to_token_stream().to_string();
-    let start = span_start(item.span());
+    let Some(argument) = item.field("argument") else {
+        return;
+    };
+    let span = item_span(item);
+    let expression = item_expression(item);
+    let start = span_start(span);
+    let path = argument.normalized();
     let qn = format!(
         "{module}::use:{}@{}:{}",
-        normalized_tokens(&item.tree),
+        path.trim_start_matches("::"),
         start.0,
         start.1
     );
@@ -38,46 +40,50 @@ pub(crate) fn record(
         &source.relative,
         &qn,
         None,
-        span_value(item.span(), &source.relative),
+        span_value(span, &source.relative),
         Default::default(),
     );
     crate::adapters::rust::relationships::define_and_contain(
         context,
         owner,
         &id,
-        item.span(),
+        span,
         &source.relative,
     );
     context.pending_imports.push(PendingImport {
         owner_id: owner.into(),
         module_qn: module.into(),
         crate_qn: crate_qn.into(),
-        item: item.clone(),
+        item: NodeRef::new(&source.syntax, argument),
         expression,
-        span: span_value(item.span(), &source.relative),
+        span: span_value(span, &source.relative),
     });
 }
 
 pub(crate) fn resolve_all(context: &mut Context) {
-    let pending = context.pending_imports.clone();
+    let pending = std::mem::take(&mut context.pending_imports);
+    let scans: Vec<_> = pending
+        .iter()
+        .map(|item| {
+            let mut bindings = Vec::new();
+            flatten(item.item.node(), "", &mut bindings);
+            bindings
+        })
+        .collect();
     for _ in 0..4 {
         let mut changed = false;
-        for item in &pending {
-            let mut bindings = Vec::new();
-            flatten(&item.item.tree, &mut Vec::new(), &mut bindings);
+        for (item, bindings) in pending.iter().zip(&scans) {
             for binding in bindings {
-                changed |= install(context, item, &binding, false);
+                changed |= install(context, item, binding, false);
             }
         }
         if !changed {
             break;
         }
     }
-    for item in pending {
-        let mut bindings = Vec::new();
-        flatten(&item.item.tree, &mut Vec::new(), &mut bindings);
+    for (item, bindings) in pending.iter().zip(scans) {
         for binding in bindings {
-            install(context, &item, &binding, true);
+            install(context, item, &binding, true);
         }
     }
 }
@@ -167,46 +173,65 @@ fn install(context: &mut Context, item: &PendingImport, binding: &Binding, emit:
     changed
 }
 
-fn flatten(tree: &UseTree, prefix: &mut Vec<String>, output: &mut Vec<Binding>) {
-    match tree {
-        UseTree::Path(value) => {
-            prefix.push(value.ident.to_string());
-            flatten(&value.tree, prefix, output);
-            prefix.pop();
+fn flatten(tree: Ast<'_>, prefix: &str, output: &mut Vec<Binding>) {
+    match tree.kind() {
+        "scoped_use_list" => {
+            if let Some(list) = tree.field("list") {
+                let prefix = tree.field("path").map_or_else(
+                    || prefix.to_owned(),
+                    |path| join_path(prefix, &path.normalized()),
+                );
+                flatten(list, &prefix, output);
+            }
         }
-        UseTree::Name(value) if value.ident == "self" => output.push(Binding {
-            path: prefix.join("::"),
-            alias: prefix.last().cloned(),
-            glob: false,
-        }),
-        UseTree::Name(value) => {
-            let mut path = prefix.clone();
-            path.push(value.ident.to_string());
-            output.push(Binding {
-                path: path.join("::"),
-                alias: None,
-                glob: false,
-            });
-        }
-        UseTree::Rename(value) => {
-            let mut path = prefix.clone();
-            path.push(value.ident.to_string());
-            output.push(Binding {
-                path: path.join("::"),
-                alias: Some(value.rename.to_string()),
-                glob: false,
-            });
-        }
-        UseTree::Glob(_) => output.push(Binding {
-            path: prefix.join("::"),
-            alias: None,
-            glob: true,
-        }),
-        UseTree::Group(value) => {
-            for item in &value.items {
+        "use_list" => {
+            for item in tree.children() {
                 flatten(item, prefix, output);
             }
         }
+        "use_as_clause" => {
+            if let (Some(path), Some(alias)) = (tree.field("path"), tree.field("alias")) {
+                output.push(Binding {
+                    path: join_path(prefix, &path.normalized()),
+                    alias: Some(alias.text().into()),
+                    glob: false,
+                });
+            }
+        }
+        "use_wildcard" => output.push(Binding {
+            path: tree.children().next().map_or_else(
+                || prefix.to_owned(),
+                |path| join_path(prefix, &path.normalized()),
+            ),
+            alias: None,
+            glob: true,
+        }),
+        "self" => output.push(Binding {
+            path: prefix.into(),
+            alias: prefix
+                .split("::")
+                .last()
+                .filter(|part| !part.is_empty())
+                .map(str::to_owned),
+            glob: false,
+        }),
+        "identifier" | "scoped_identifier" | "crate" | "super" | "metavariable" => {
+            output.push(Binding {
+                path: join_path(prefix, &tree.normalized()),
+                alias: None,
+                glob: false,
+            })
+        }
+        _ => {}
+    }
+}
+
+fn join_path(prefix: &str, path: &str) -> String {
+    let path = path.trim_start_matches("::");
+    if prefix.is_empty() {
+        path.into()
+    } else {
+        format!("{prefix}::{path}")
     }
 }
 

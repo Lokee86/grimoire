@@ -89,7 +89,7 @@ const DEFINITIONS: &[StaticDefinition] = &[
         "rust",
         &[".rs"],
         &["Cargo.toml", "Cargo.lock"],
-        false,
+        true,
     ),
     def(
         "typescript",

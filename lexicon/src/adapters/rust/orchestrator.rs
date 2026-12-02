@@ -3,7 +3,7 @@ use std::path::Path;
 
 use anyhow::Result;
 
-use crate::{Analysis, FACT_SCHEMA_VERSION, FactHeader};
+use crate::{AdapterMode, AdapterRequest, Analysis, FACT_SCHEMA_VERSION, FactHeader};
 
 use super::contract::Facts;
 use super::model::Context;
@@ -11,15 +11,13 @@ use super::{
     dataflow, dependencies, discovery, extractor, parser, semantic_facts, semantic_outcomes,
 };
 
-pub(crate) fn analyze(
-    repo: &Path,
-    changed_files: Option<&[String]>,
-    removed_files: Option<&[String]>,
-) -> Result<Analysis> {
+pub(crate) fn analyze(repo: &Path, request: &AdapterRequest) -> Result<Analysis> {
     let metadata = discovery::load_metadata(repo)?;
     let repository = discovery::repository_identity(repo, &metadata);
-    let sources = parser::parse_sources(repo)?;
+    let sources =
+        parser::parse_sources(repo, request.workers, request.shards, request.merge_fan_in)?;
     let mut context = Context {
+        workers: request.workers.min(request.shards).max(1),
         repo: repo.to_path_buf(),
         repository: repository.clone(),
         sources,
@@ -27,12 +25,14 @@ pub(crate) fn analyze(
         crates: Vec::new(),
         modules: BTreeMap::new(),
         symbols: BTreeMap::new(),
+        short_names: BTreeMap::new(),
         types: BTreeMap::new(),
         traits: BTreeMap::new(),
         macros: BTreeMap::new(),
         constructors: BTreeMap::new(),
         constructor_types: BTreeMap::new(),
         type_aliases: BTreeMap::new(),
+        type_shapes: Default::default(),
         value_types: BTreeMap::new(),
         type_qn_by_id: BTreeMap::new(),
         trait_qn_by_id: BTreeMap::new(),
@@ -63,15 +63,15 @@ pub(crate) fn analyze(
     semantic_outcomes::emit(&mut context);
     dataflow::emit(&mut context);
 
-    let incremental = changed_files.is_some() || removed_files.is_some();
+    let incremental = request.mode == AdapterMode::Incremental;
     Ok(Analysis::new(
         FactHeader {
             adapter_version: super::ADAPTER_VERSION.into(),
-            changed_files: incremental.then(|| normalized(changed_files.unwrap_or_default())),
+            changed_files: incremental.then(|| normalized(&request.changed_files)),
             language: "rust".into(),
             mode: incremental.then(|| "incremental".into()),
             record: "lexicon".into(),
-            removed_files: incremental.then(|| normalized(removed_files.unwrap_or_default())),
+            removed_files: incremental.then(|| normalized(&request.removed_files)),
             repository,
             schema_version: FACT_SCHEMA_VERSION,
             shared_complete: incremental.then_some(true),

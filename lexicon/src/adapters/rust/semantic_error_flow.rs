@@ -1,113 +1,76 @@
-use crate::adapters::rust::semantic_actions::{actions_for_block, actions_for_expr};
-use proc_macro2::Span;
-use syn::spanned::Spanned;
-use syn::visit::{self, Visit};
+use super::ast::{Ast, Span};
+use super::semantic_actions::{actions_for_block, actions_for_expr, is_err_expression};
+use super::semantic_facts::is_err_pattern;
 
 pub(crate) struct FlowEvidence {
     pub(crate) handler_span: Span,
     pub(crate) flow: &'static str,
     pub(crate) evidence_span: Span,
 }
-
-pub(crate) fn collect(file: &syn::File) -> Vec<FlowEvidence> {
-    let mut collector = FlowCollector::default();
-    collector.visit_file(file);
-    collector.flows
+pub(crate) fn collect(root: Ast<'_>) -> Vec<FlowEvidence> {
+    let mut flows = Vec::new();
+    visit(root, &mut flows);
+    flows
 }
-
-#[derive(Default)]
-struct FlowCollector {
-    flows: Vec<FlowEvidence>,
+fn expr(node: Ast<'_>) -> Ast<'_> {
+    if node.kind() == "expression_statement" {
+        node.children().next().unwrap_or(node)
+    } else {
+        node
+    }
 }
-
-impl<'ast> Visit<'ast> for FlowCollector {
-    fn visit_block(&mut self, node: &'ast syn::Block) {
-        visit::visit_block(self, node);
-        for pair in node.stmts.windows(2) {
-            let Some(current) = stmt_expr(&pair[0]) else {
-                continue;
-            };
-            let Some((flow, evidence_span)) = classify_following_flow(&pair[1]) else {
-                continue;
-            };
-            match current {
-                syn::Expr::Match(value) => {
-                    for arm in &value.arms {
-                        if is_err_pattern(&arm.pat) && actions_for_expr(&arm.body).is_empty() {
-                            self.flows.push(FlowEvidence {
-                                handler_span: arm.span(),
-                                flow,
-                                evidence_span,
-                            });
-                        }
-                    }
+fn visit(node: Ast<'_>, flows: &mut Vec<FlowEvidence>) {
+    for child in node.children() {
+        visit(child, flows);
+    }
+    if node.kind() != "block" {
+        return;
+    }
+    let statements: Vec<_> = node.children().collect();
+    for pair in statements.windows(2) {
+        let current = expr(pair[0]);
+        let following = expr(pair[1]);
+        let flow = match following.kind() {
+            "return_expression" => {
+                if following.children().next().is_some_and(is_err_expression) {
+                    "enclosing-propagation"
+                } else {
+                    "fallback"
                 }
-                syn::Expr::If(value) => {
-                    if let syn::Expr::Let(condition) = value.cond.as_ref()
-                        && is_err_pattern(&condition.pat)
-                        && actions_for_block(&value.then_branch).is_empty()
+            }
+            "try_expression" => "enclosing-propagation",
+            "let_declaration" => "continuation",
+            kind if kind.ends_with("_expression") || kind == "call_expression" => "continuation",
+            _ => continue,
+        };
+        let evidence_span = following.span();
+        if current.kind() == "match_expression" {
+            if let Some(body) = current.field("body") {
+                for arm in body.children().filter(|n| n.kind() == "match_arm") {
+                    if let (Some(pattern), Some(value)) = (arm.field("pattern"), arm.field("value"))
+                        && is_err_pattern(pattern)
+                        && actions_for_expr(value).is_empty()
                     {
-                        self.flows.push(FlowEvidence {
-                            handler_span: value.then_branch.span(),
+                        flows.push(FlowEvidence {
+                            handler_span: arm.span(),
                             flow,
                             evidence_span,
                         });
                     }
                 }
-                _ => {}
             }
+        } else if current.kind() == "if_expression"
+            && let (Some(condition), Some(body)) =
+                (current.field("condition"), current.field("consequence"))
+            && condition.kind() == "let_condition"
+            && condition.field("pattern").is_some_and(is_err_pattern)
+            && actions_for_block(body).is_empty()
+        {
+            flows.push(FlowEvidence {
+                handler_span: body.span(),
+                flow,
+                evidence_span,
+            });
         }
-    }
-}
-
-fn stmt_expr(statement: &syn::Stmt) -> Option<&syn::Expr> {
-    match statement {
-        syn::Stmt::Expr(expression, _) => Some(expression),
-        _ => None,
-    }
-}
-
-fn classify_following_flow(statement: &syn::Stmt) -> Option<(&'static str, Span)> {
-    match statement {
-        syn::Stmt::Expr(syn::Expr::Return(value), _) => {
-            let flow = if value.expr.as_deref().is_some_and(is_err_expression) {
-                "enclosing-propagation"
-            } else {
-                "fallback"
-            };
-            Some((flow, value.span()))
-        }
-        syn::Stmt::Expr(syn::Expr::Try(value), _) => Some(("enclosing-propagation", value.span())),
-        syn::Stmt::Expr(value, _) => Some(("continuation", value.span())),
-        syn::Stmt::Local(value) => Some(("continuation", value.span())),
-        _ => None,
-    }
-}
-
-fn is_err_expression(expression: &syn::Expr) -> bool {
-    matches!(
-        expression,
-        syn::Expr::Call(call)
-            if matches!(call.func.as_ref(), syn::Expr::Path(path) if path.path.segments.last().is_some_and(|part| part.ident == "Err"))
-    )
-}
-
-fn is_err_pattern(pattern: &syn::Pat) -> bool {
-    match pattern {
-        syn::Pat::TupleStruct(value) => value
-            .path
-            .segments
-            .last()
-            .is_some_and(|part| part.ident == "Err"),
-        syn::Pat::Path(value) => value
-            .path
-            .segments
-            .last()
-            .is_some_and(|part| part.ident == "Err"),
-        syn::Pat::Or(value) => value.cases.iter().any(is_err_pattern),
-        syn::Pat::Paren(value) => is_err_pattern(&value.pat),
-        syn::Pat::Reference(value) => is_err_pattern(&value.pat),
-        syn::Pat::Type(value) => is_err_pattern(&value.pat),
-        _ => false,
     }
 }

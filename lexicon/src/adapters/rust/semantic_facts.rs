@@ -1,9 +1,7 @@
+use super::ast::{Ast, Span};
 use crate::adapters::rust::model::{Context, SourceFile};
 use crate::adapters::rust::paths::{span_start, span_value};
-use proc_macro2::Span;
 use std::collections::BTreeMap;
-use syn::spanned::Spanned;
-use syn::visit::{self, Visit};
 
 const CAPABILITIES: &str = "control-flow,error-handling,calls,source-spans,outcome-obligations";
 const GENERATED_MARKERS: &[&str] = &[
@@ -30,8 +28,8 @@ pub(crate) fn emit(context: &mut Context) {
         }
         emit_capabilities(context, &source);
         let mut collector = HandlerCollector::default();
-        collector.visit_file(&source.syntax);
-        for flow in crate::adapters::rust::semantic_error_flow::collect(&source.syntax) {
+        collector.visit(source.syntax.root());
+        for flow in crate::adapters::rust::semantic_error_flow::collect(source.syntax.root()) {
             collector.attach_flow(flow.handler_span, flow.flow, flow.evidence_span);
         }
         for handler in collector.handlers {
@@ -41,8 +39,9 @@ pub(crate) fn emit(context: &mut Context) {
 }
 
 pub(crate) fn is_generated_semantic_source(source: &SourceFile) -> bool {
-    let limit = source.content.len().min(4096);
-    let head = String::from_utf8_lossy(&source.content[..limit]).to_lowercase();
+    let bytes = source.syntax.text().as_bytes();
+    let limit = bytes.len().min(4096);
+    let head = String::from_utf8_lossy(&bytes[..limit]).to_lowercase();
     GENERATED_MARKERS.iter().any(|marker| head.contains(marker))
 }
 
@@ -127,31 +126,32 @@ struct HandlerCollector {
     handlers: Vec<Handler>,
 }
 
-impl<'ast> Visit<'ast> for HandlerCollector {
-    fn visit_expr_match(&mut self, node: &'ast syn::ExprMatch) {
-        for arm in &node.arms {
-            if is_err_pattern(&arm.pat) {
-                self.handlers.push(Handler {
-                    span: arm.span(),
-                    actions: actions_for_expr(&arm.body),
-                    flows: Vec::new(),
-                });
-            }
-        }
-        visit::visit_expr_match(self, node);
-    }
-
-    fn visit_expr_if(&mut self, node: &'ast syn::ExprIf) {
-        if let syn::Expr::Let(condition) = node.cond.as_ref()
-            && is_err_pattern(&condition.pat)
+impl HandlerCollector {
+    fn visit(&mut self, node: Ast<'_>) {
+        if node.kind() == "match_arm"
+            && let (Some(pattern), Some(body)) = (node.field("pattern"), node.field("value"))
+            && is_err_pattern(pattern)
         {
             self.handlers.push(Handler {
-                span: node.then_branch.span(),
-                actions: actions_for_block(&node.then_branch),
+                span: node.span(),
+                actions: actions_for_expr(body),
+                flows: Vec::new(),
+            });
+        } else if node.kind() == "if_expression"
+            && let (Some(condition), Some(body)) =
+                (node.field("condition"), node.field("consequence"))
+            && condition.kind() == "let_condition"
+            && condition.field("pattern").is_some_and(is_err_pattern)
+        {
+            self.handlers.push(Handler {
+                span: body.span(),
+                actions: actions_for_block(body),
                 flows: Vec::new(),
             });
         }
-        visit::visit_expr_if(self, node);
+        for child in node.children() {
+            self.visit(child);
+        }
     }
 }
 
@@ -168,22 +168,18 @@ impl HandlerCollector {
     }
 }
 
-fn is_err_pattern(pattern: &syn::Pat) -> bool {
-    match pattern {
-        syn::Pat::TupleStruct(value) => value
-            .path
-            .segments
-            .last()
-            .is_some_and(|part| part.ident == "Err"),
-        syn::Pat::Path(value) => value
-            .path
-            .segments
-            .last()
-            .is_some_and(|part| part.ident == "Err"),
-        syn::Pat::Or(value) => value.cases.iter().any(is_err_pattern),
-        syn::Pat::Paren(value) => is_err_pattern(&value.pat),
-        syn::Pat::Reference(value) => is_err_pattern(&value.pat),
-        syn::Pat::Type(value) => is_err_pattern(&value.pat),
+pub(crate) fn is_err_pattern(pattern: Ast<'_>) -> bool {
+    match pattern.kind() {
+        "tuple_struct_pattern" => pattern
+            .field("type")
+            .or_else(|| pattern.children().next())
+            .is_some_and(|n| n.text().rsplit("::").next() == Some("Err")),
+        "identifier" | "scoped_identifier" => pattern.text().rsplit("::").next() == Some("Err"),
+        "match_pattern"
+        | "or_pattern"
+        | "reference_pattern"
+        | "parenthesized_pattern"
+        | "captured_pattern" => pattern.children().any(is_err_pattern),
         _ => false,
     }
 }

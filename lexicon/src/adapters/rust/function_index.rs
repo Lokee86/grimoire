@@ -1,10 +1,9 @@
+use super::ast::Ast;
 use crate::adapters::rust::model::{Context, FunctionBody, FunctionInfo};
 use crate::adapters::rust::paths::{span_start, span_value};
 use crate::adapters::rust::syntax;
 use serde_json::Value;
 use std::collections::BTreeMap;
-use syn::spanned::Spanned;
-use syn::visit::{self, Visit};
 
 pub(crate) struct Registration<'a> {
     pub(crate) id: String,
@@ -12,7 +11,7 @@ pub(crate) struct Registration<'a> {
     pub(crate) module_qn: &'a str,
     pub(crate) crate_qn: &'a str,
     pub(crate) source_path: &'a str,
-    pub(crate) signature: &'a syn::Signature,
+    pub(crate) signature: Ast<'a>,
     pub(crate) body: FunctionBody,
     pub(crate) self_type: Option<String>,
     pub(crate) trait_path: Option<String>,
@@ -27,7 +26,7 @@ pub(crate) fn register(context: &mut Context, registration: Registration<'_>) {
         source_path: registration.source_path.into(),
         body: registration.body.clone(),
         parameters: syntax::signature_parameters(registration.signature),
-        return_type: syntax::return_type(&registration.signature.output),
+        return_type: syntax::return_type(registration.signature),
         self_type: registration.self_type,
         trait_path: registration.trait_path,
         generic_bounds: syntax::generic_bounds(registration.signature),
@@ -42,14 +41,12 @@ pub(crate) fn register(context: &mut Context, registration: Registration<'_>) {
 }
 
 fn register_closures(context: &mut Context, parent: &FunctionInfo) {
-    let mut collector = ClosureCollector {
-        closures: Vec::new(),
-    };
-    match &parent.body {
-        FunctionBody::Block(block) => collector.visit_block(block),
-        FunctionBody::Expr(expression) => collector.visit_expr(expression),
-    }
-    for closure in collector.closures {
+    let mut closures = Vec::new();
+    collect_closures(parent.body.node(), &mut closures);
+    for closure in closures {
+        let Some(body) = closure.field("body") else {
+            continue;
+        };
         let start = span_start(closure.span());
         let key = (parent.source_path.clone(), start.0, start.1);
         if context.closure_ids.contains_key(&key) {
@@ -87,9 +84,9 @@ fn register_closures(context: &mut Context, parent: &FunctionInfo) {
                 module_qn: parent.module_qn.clone(),
                 crate_qn: parent.crate_qn.clone(),
                 source_path: parent.source_path.clone(),
-                body: FunctionBody::Expr((*closure.body).clone()),
-                parameters: syntax::closure_parameters(&closure),
-                return_type: syntax::return_type(&closure.output),
+                body: parent.body.with_node(body),
+                parameters: syntax::closure_parameters(closure),
+                return_type: syntax::return_type(closure),
                 self_type: parent.self_type.clone(),
                 trait_path: parent.trait_path.clone(),
                 generic_bounds: parent.generic_bounds.clone(),
@@ -98,12 +95,11 @@ fn register_closures(context: &mut Context, parent: &FunctionInfo) {
     }
 }
 
-struct ClosureCollector {
-    closures: Vec<syn::ExprClosure>,
-}
-impl<'ast> Visit<'ast> for ClosureCollector {
-    fn visit_expr_closure(&mut self, value: &'ast syn::ExprClosure) {
-        self.closures.push(value.clone());
-        visit::visit_expr_closure(self, value);
+fn collect_closures<'tree>(node: Ast<'tree>, closures: &mut Vec<Ast<'tree>>) {
+    if node.kind() == "closure_expression" {
+        closures.push(node);
+    }
+    for child in node.children() {
+        collect_closures(child, closures);
     }
 }

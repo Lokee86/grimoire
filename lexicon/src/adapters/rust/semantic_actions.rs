@@ -1,7 +1,5 @@
-use proc_macro2::Span;
+use super::ast::{Ast, Span};
 use std::collections::BTreeMap;
-use syn::spanned::Spanned;
-use syn::visit::{self, Visit};
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum ErrorAction {
@@ -9,7 +7,6 @@ pub(crate) enum ErrorAction {
     Record,
     Recover,
 }
-
 impl ErrorAction {
     pub(crate) fn name(self) -> &'static str {
         match self {
@@ -19,118 +16,81 @@ impl ErrorAction {
         }
     }
 }
-
 #[derive(Default)]
 struct ActionCollector {
     actions: BTreeMap<ErrorAction, Span>,
 }
-
 impl ActionCollector {
     fn record(&mut self, action: ErrorAction, span: Span) {
         self.actions.entry(action).or_insert(span);
     }
-
-    fn record_macro(&mut self, node: &syn::Macro, span: Span) {
-        let name = node.path.segments.last().map(|part| part.ident.to_string());
-        if name.as_deref().is_some_and(is_recording_target) {
-            self.record(ErrorAction::Record, span);
+    fn visit(&mut self, node: Ast<'_>) {
+        match node.kind() {
+            "closure_expression" | "match_expression" | "if_expression" | "function_item"
+            | "struct_item" | "impl_item" => return,
+            "try_expression" => {
+                self.record(ErrorAction::Propagate, node.span());
+                return;
+            }
+            "return_expression" => {
+                if let Some(value) = node.children().next() {
+                    self.record(
+                        if is_err_expression(value) {
+                            ErrorAction::Propagate
+                        } else {
+                            ErrorAction::Recover
+                        },
+                        node.span(),
+                    );
+                }
+                return;
+            }
+            "call_expression" => {
+                let target = node.field("function").map(|n| {
+                    if n.kind() == "field_expression" {
+                        n.field("field").map(|f| f.text()).unwrap_or("")
+                    } else {
+                        n.text().rsplit("::").next().unwrap_or("")
+                    }
+                });
+                let action = if target == Some("Err") {
+                    ErrorAction::Propagate
+                } else if target.is_some_and(is_recording_target) {
+                    ErrorAction::Record
+                } else {
+                    ErrorAction::Recover
+                };
+                self.record(action, node.span());
+            }
+            "assignment_expression" | "break_expression" | "continue_expression" => {
+                self.record(ErrorAction::Recover, node.span())
+            }
+            "macro_invocation" => {
+                let name = node
+                    .field("macro")
+                    .or_else(|| node.children().next())
+                    .map(|n| n.text().rsplit("::").next().unwrap_or(""));
+                if name.is_some_and(is_recording_target) {
+                    self.record(ErrorAction::Record, node.span());
+                }
+                return;
+            }
+            _ => {}
+        }
+        for child in node.children() {
+            self.visit(child);
         }
     }
 }
-
-impl<'ast> Visit<'ast> for ActionCollector {
-    fn visit_expr_closure(&mut self, _: &'ast syn::ExprClosure) {}
-
-    fn visit_item(&mut self, _: &'ast syn::Item) {}
-
-    fn visit_expr_match(&mut self, _: &'ast syn::ExprMatch) {}
-
-    fn visit_expr_if(&mut self, _: &'ast syn::ExprIf) {}
-
-    fn visit_expr_try(&mut self, node: &'ast syn::ExprTry) {
-        self.record(ErrorAction::Propagate, node.span());
+pub(crate) fn is_err_expression(node: Ast<'_>) -> bool {
+    if node.kind() == "parenthesized_expression" {
+        return node.children().next().is_some_and(is_err_expression);
     }
-
-    fn visit_expr_return(&mut self, node: &'ast syn::ExprReturn) {
-        if let Some(expression) = &node.expr {
-            let action = if is_err_expression(expression) {
-                ErrorAction::Propagate
-            } else {
-                ErrorAction::Recover
-            };
-            self.record(action, node.span());
-        }
-    }
-
-    fn visit_expr_call(&mut self, node: &'ast syn::ExprCall) {
-        let target = expression_leaf(&node.func);
-        let action = if target.as_deref() == Some("Err") {
-            ErrorAction::Propagate
-        } else if target.as_deref().is_some_and(is_recording_target) {
-            ErrorAction::Record
-        } else {
-            ErrorAction::Recover
-        };
-        self.record(action, node.span());
-        visit::visit_expr_call(self, node);
-    }
-
-    fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
-        let name = node.method.to_string();
-        self.record(
-            if is_recording_target(&name) {
-                ErrorAction::Record
-            } else {
-                ErrorAction::Recover
-            },
-            node.span(),
-        );
-        visit::visit_expr_method_call(self, node);
-    }
-
-    fn visit_expr_assign(&mut self, node: &'ast syn::ExprAssign) {
-        self.record(ErrorAction::Recover, node.span());
-        visit::visit_expr_assign(self, node);
-    }
-
-    fn visit_expr_break(&mut self, node: &'ast syn::ExprBreak) {
-        self.record(ErrorAction::Recover, node.span());
-    }
-
-    fn visit_expr_continue(&mut self, node: &'ast syn::ExprContinue) {
-        self.record(ErrorAction::Recover, node.span());
-    }
-
-    fn visit_expr_macro(&mut self, node: &'ast syn::ExprMacro) {
-        self.record_macro(&node.mac, node.span());
-    }
-
-    fn visit_macro(&mut self, node: &'ast syn::Macro) {
-        self.record_macro(node, node.span());
-        visit::visit_macro(self, node);
-    }
+    node.kind() == "call_expression"
+        && node
+            .field("function")
+            .is_some_and(|n| n.text().rsplit("::").next() == Some("Err"))
 }
-
-fn is_err_expression(expression: &syn::Expr) -> bool {
-    match expression {
-        syn::Expr::Call(call) => expression_leaf(&call.func).as_deref() == Some("Err"),
-        syn::Expr::Paren(value) => is_err_expression(&value.expr),
-        syn::Expr::Group(value) => is_err_expression(&value.expr),
-        _ => false,
-    }
-}
-
-fn expression_leaf(expression: &syn::Expr) -> Option<String> {
-    match expression {
-        syn::Expr::Path(value) => value
-            .path
-            .segments
-            .last()
-            .map(|part| part.ident.to_string()),
-        _ => None,
-    }
-}
-
 fn is_recording_target(name: &str) -> bool {
     matches!(
         name.to_ascii_lowercase().as_str(),
@@ -143,15 +103,11 @@ fn is_recording_target(name: &str) -> bool {
             | "eprintln"
     )
 }
-
-pub(crate) fn actions_for_expr(expression: &syn::Expr) -> Vec<(ErrorAction, Span)> {
-    let mut collector = ActionCollector::default();
-    collector.visit_expr(expression);
-    collector.actions.into_iter().collect()
+pub(crate) fn actions_for_expr(node: Ast<'_>) -> Vec<(ErrorAction, Span)> {
+    let mut c = ActionCollector::default();
+    c.visit(node);
+    c.actions.into_iter().collect()
 }
-
-pub(crate) fn actions_for_block(block: &syn::Block) -> Vec<(ErrorAction, Span)> {
-    let mut collector = ActionCollector::default();
-    collector.visit_block(block);
-    collector.actions.into_iter().collect()
+pub(crate) fn actions_for_block(node: Ast<'_>) -> Vec<(ErrorAction, Span)> {
+    actions_for_expr(node)
 }

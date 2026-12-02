@@ -12,6 +12,8 @@ Arcana verifies Lexicon state and converts supported normalized facts into repos
 
 Arcana consumes Lexicon snapshot contract v1 and compacts its durable identities into a packed repository graph. Binary v2 fact objects are the normal snapshot transport; binary v1 and legacy JSON remain readable during migration: Arcana verifies their exact content hashes, decodes their node, edge, and unresolved sections into typed records, and does not reconstruct JSONL. Legacy canonical JSON fact objects and the complete JSONL importer remain available for migration and diagnostics.
 
+Arcana accepts the optional `dependency_index_id` string in each Lexicon v1 language entry. Lexicon uses this index for incremental scan planning. Arcana builds its graph from the verified shared and per-file fact objects.
+
 ## Identity boundary
 
 Lexicon owns cross-tool SHA-256 node identities. Arcana stores each full Lexicon identity in `repository.arcana`, hashes it into an internal 64-bit `NodeKey`, checks for compaction collisions during import, and assigns dense packed `NodeId` values during compilation. Dense IDs are snapshot-local and must never escape as durable cross-tool identities. Lexicon file content IDs are compacted for Arcana's internal change detection.
@@ -58,7 +60,7 @@ Scoped Lexicon `mode=incremental` JSONL streams remain invalid as complete impor
 
 | Contract concern | Primary implementation | Related tests |
 | --- | --- | --- |
-| Snapshot metadata and bounded object loading | `src/lexicon/metadata.rs`, `snapshot.rs`, `snapshot_support.rs`, `stream_records.rs`, `format.rs`, `binary.rs`, `object.rs` | Lexicon module tests, two-pass parity tests, and binary/format tests |
+| Snapshot metadata and bounded object loading | `src/lexicon/metadata.rs`, `snapshot.rs`, `snapshot_support.rs`, `stream_records.rs`, `format.rs`, `binary.rs`, `object.rs` | Lexicon module tests, two-pass parity tests, binary/format tests, and the [combined build sync check](../../docs/development/release-workflow.md#build-layout) |
 | Record, identity, and ownership-preserving compilation | `src/lexicon/records.rs`, `src/repository/model.rs`, `src/repository/compiler.rs`, `src/repository/catalogue.rs`, `src/cli_compile.rs` | record conversion, consuming-compiler parity/move tests, and catalogue-index tests |
 | Compatibility warnings | `src/lexicon/mod.rs`, `records.rs`, `src/cli_sync.rs` | Lexicon and sync tests; installed release-consumer warning smoke |
 | Snapshot comparison and update choice | `src/lexicon/metadata.rs`, `src/cli_sync.rs`, `src/cli_sync_build.rs`, `src/repository/repository_update_base.rs`, `incremental.rs`, `incremental_store.rs`, `src/repository_store/reader_incremental.rs` | sync metadata, lightweight update-base, ownership-index, and incremental-store tests |

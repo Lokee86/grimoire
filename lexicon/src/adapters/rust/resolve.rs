@@ -31,45 +31,55 @@ pub(crate) fn resolve_qns(
     raw: &str,
     function: &FunctionInfo,
 ) -> BTreeSet<String> {
+    resolve_in_scope(
+        context,
+        raw,
+        &function.module_qn,
+        &function.crate_qn,
+        function.self_type.as_deref(),
+    )
+}
+
+fn resolve_in_scope(
+    context: &Context,
+    raw: &str,
+    module_qn: &str,
+    crate_qn: &str,
+    self_type: Option<&str>,
+) -> BTreeSet<String> {
     let path = clean_path(raw);
     if path.is_empty() {
         return BTreeSet::new();
     }
     if path == "Self" {
-        return function
-            .self_type
-            .as_deref()
+        return self_type
             .filter(|value| *value != "Self")
-            .map(|value| resolve_qns(context, value, function))
+            .map(|value| resolve_in_scope(context, value, module_qn, crate_qn, None))
             .unwrap_or_default();
     }
     if let Some(rest) = path.strip_prefix("Self::") {
         let mut result = BTreeSet::new();
-        if let Some(self_type) = function
-            .self_type
-            .as_deref()
-            .filter(|value| *value != "Self")
-        {
-            for qn in resolve_qns(context, self_type, function) {
+        if let Some(self_type) = self_type.filter(|value| *value != "Self") {
+            for qn in resolve_in_scope(context, self_type, module_qn, crate_qn, None) {
                 result.extend(existing(context, [format!("{qn}::{rest}")]));
             }
         }
         return result;
     }
     if let Some(rest) = path.strip_prefix("crate::") {
-        return existing(context, [format!("{}::{rest}", function.crate_qn)]);
+        return existing(context, [format!("{}::{rest}", crate_qn)]);
     }
     if let Some(rest) = path.strip_prefix("self::") {
-        return existing(context, [format!("{}::{rest}", function.module_qn)]);
+        return existing(context, [format!("{}::{rest}", module_qn)]);
     }
     if path.starts_with("super::") {
-        let mut base = function.module_qn.as_str();
+        let mut base = module_qn;
         let mut rest = path.as_str();
         while let Some(next) = rest.strip_prefix("super::") {
             base = base
                 .rsplit_once("::")
                 .map(|(value, _)| value)
-                .unwrap_or(&function.crate_qn);
+                .unwrap_or(crate_qn);
             rest = next;
         }
         return existing(context, [format!("{base}::{rest}")]);
@@ -78,7 +88,7 @@ pub(crate) fn resolve_qns(
         .split_once("::")
         .map(|(a, b)| (a, Some(b)))
         .unwrap_or((&path, None));
-    if let Some(scope) = context.imports.get(&function.module_qn)
+    if let Some(scope) = context.imports.get(module_qn)
         && let Some(targets) = scope.bindings.get(first)
     {
         let imported = existing(
@@ -93,21 +103,21 @@ pub(crate) fn resolve_qns(
             return imported;
         }
     }
-    let mut base = function.module_qn.clone();
+    let mut base = module_qn;
     loop {
         let local = existing(context, [format!("{base}::{path}")]);
         if !local.is_empty() {
             return local;
         }
-        if base == function.crate_qn {
+        if base == crate_qn {
             break;
         }
         let Some((parent, _)) = base.rsplit_once("::") else {
             break;
         };
-        base = parent.to_string();
+        base = parent;
     }
-    if let Some(scope) = context.imports.get(&function.module_qn) {
+    if let Some(scope) = context.imports.get(module_qn) {
         let globbed = existing(
             context,
             scope
@@ -119,23 +129,45 @@ pub(crate) fn resolve_qns(
             return globbed;
         }
     }
-    if !path.contains("::") {
-        let suffix = format!("::{path}");
-        return context
-            .modules
-            .keys()
-            .chain(context.symbols.keys())
-            .chain(context.types.keys())
-            .chain(context.traits.keys())
-            .chain(context.macros.keys())
-            .chain(context.constructors.keys())
-            .chain(context.type_aliases.keys())
-            .chain(context.value_types.keys())
-            .filter(|qn| qn.ends_with(&suffix))
-            .cloned()
-            .collect();
+    if let Some(libraries) = context
+        .crates
+        .iter()
+        .find(|item| item.qn == crate_qn)
+        .and_then(|item| item.local_crates.get(first))
+    {
+        return existing(
+            context,
+            libraries.iter().map(|library| {
+                suffix
+                    .map(|rest| format!("{library}::{rest}"))
+                    .unwrap_or_else(|| library.clone())
+            }),
+        );
+    }
+    if suffix.is_none() {
+        return context.short_names.get(&path).cloned().unwrap_or_default();
     }
     BTreeSet::new()
+}
+
+pub(crate) fn index_symbols(context: &mut Context) {
+    let mut index = BTreeMap::<String, BTreeSet<String>>::new();
+    for qn in context
+        .modules
+        .keys()
+        .chain(context.symbols.keys())
+        .chain(context.types.keys())
+        .chain(context.traits.keys())
+        .chain(context.macros.keys())
+        .chain(context.constructors.keys())
+        .chain(context.type_aliases.keys())
+        .chain(context.value_types.keys())
+    {
+        if let Some((_, name)) = qn.rsplit_once("::") {
+            index.entry(name.to_owned()).or_default().insert(qn.clone());
+        }
+    }
+    context.short_names = index;
 }
 
 fn existing(context: &Context, candidates: impl IntoIterator<Item = String>) -> BTreeSet<String> {
@@ -188,20 +220,7 @@ pub(crate) fn resolve_any_qns(
     module_qn: &str,
     crate_qn: &str,
 ) -> BTreeSet<String> {
-    let function = FunctionInfo {
-        id: String::new(),
-        qn: String::new(),
-        module_qn: module_qn.into(),
-        crate_qn: crate_qn.into(),
-        source_path: String::new(),
-        body: crate::adapters::rust::model::FunctionBody::Expr(syn::parse_quote!(())),
-        parameters: Vec::new(),
-        return_type: None,
-        self_type: None,
-        trait_path: None,
-        generic_bounds: BTreeMap::new(),
-    };
-    resolve_qns(context, path, &function)
+    resolve_in_scope(context, path, module_qn, crate_qn, None)
 }
 
 pub(crate) fn clean_path(raw: &str) -> String {

@@ -1,133 +1,127 @@
-use crate::adapters::rust::declarations::{add_node, value_type};
-use crate::adapters::rust::function_index::{self, Registration};
-use crate::adapters::rust::model::{Context, FunctionBody, MethodInfo, SourceFile};
-use crate::adapters::rust::paths::span_value;
-use crate::adapters::rust::syntax::normalized_tokens;
-use quote::ToTokens;
-use syn::spanned::Spanned;
+use super::ast::{Ast, NodeRef};
+use super::declarations::{add_node, item_expression, item_span, value_type};
+use super::function_index::{self, Registration};
+use super::model::{Context, MethodInfo, SourceFile};
+use super::paths::span_value;
+use super::relationships::define_and_contain;
 
 pub(crate) fn trait_decl(
     context: &mut Context,
-    item: &syn::ItemTrait,
+    item: Ast<'_>,
     owner: &str,
     module: &str,
     crate_qn: &str,
     source: &SourceFile,
 ) {
-    let name = item.ident.to_string();
+    let Some(name) = item.field("name") else {
+        return;
+    };
+    let name = name.text();
     let qn = format!("{module}::{name}");
-    let id = add_node(context, "trait", &qn, &name, source, item.span(), "trait");
+    let span = item_span(item);
+    let id = add_node(context, "trait", &qn, name, source, span, "trait");
     context.symbols.insert(qn.clone(), id.clone());
     context.traits.insert(qn.clone(), id.clone());
     context.trait_qn_by_id.insert(id.clone(), qn.clone());
-    crate::adapters::rust::relationships::define_and_contain(
-        context,
-        owner,
-        &id,
-        item.span(),
-        &source.relative,
-    );
-    for trait_item in &item.items {
-        if let syn::TraitItem::Fn(method) = trait_item {
-            let method_name = method.sig.ident.to_string();
-            let method_qn = format!("{qn}::{method_name}");
-            let method_id = add_node(
+    define_and_contain(context, owner, &id, span, &source.relative);
+    for method in item.field("body").into_iter().flat_map(Ast::children) {
+        if !matches!(method.kind(), "function_item" | "function_signature_item") {
+            continue;
+        }
+        let Some(method_name) = method.field("name") else {
+            continue;
+        };
+        let method_name = method_name.text().to_owned();
+        let method_qn = format!("{qn}::{method_name}");
+        let span = item_span(method);
+        let method_id = add_node(
+            context,
+            "method",
+            &method_qn,
+            &method_name,
+            source,
+            span,
+            "trait-method",
+        );
+        context.symbols.insert(method_qn.clone(), method_id.clone());
+        context.trait_method_ids.insert(method_id.clone());
+        context
+            .trait_method_index
+            .entry((id.clone(), method_name.clone()))
+            .or_default()
+            .push(method_id.clone());
+        context
+            .function_qn_by_id
+            .insert(method_id.clone(), method_qn.clone());
+        define_and_contain(context, &id, &method_id, span, &source.relative);
+        context.methods.push(MethodInfo {
+            id: method_id.clone(),
+            self_type: "Self".into(),
+            trait_path: Some(qn.clone()),
+            name: method_name,
+            module_qn: module.into(),
+            crate_qn: crate_qn.into(),
+            declaration: NodeRef::new(&source.syntax, method),
+        });
+        if let Some(body) = method.field("body") {
+            function_index::register(
                 context,
-                "method",
-                &method_qn,
-                &method_name,
-                source,
-                method.span(),
-                "trait-method",
+                Registration {
+                    id: method_id,
+                    qn: method_qn,
+                    module_qn: module,
+                    crate_qn,
+                    source_path: &source.relative,
+                    signature: method,
+                    body: NodeRef::new(&source.syntax, body),
+                    self_type: Some("Self".into()),
+                    trait_path: Some(qn.clone()),
+                },
             );
-            context.symbols.insert(method_qn.clone(), method_id.clone());
-            context.trait_method_ids.insert(method_id.clone());
-            context
-                .trait_method_index
-                .entry((id.clone(), method_name.clone()))
-                .or_default()
-                .push(method_id.clone());
-            context
-                .function_qn_by_id
-                .insert(method_id.clone(), method_qn.clone());
-            crate::adapters::rust::relationships::define_and_contain(
-                context,
-                &id,
-                &method_id,
-                method.span(),
-                &source.relative,
-            );
-            context.methods.push(MethodInfo {
-                id: method_id.clone(),
-                self_type: "Self".into(),
-                trait_path: Some(qn.clone()),
-                name: method_name,
-                module_qn: module.into(),
-                crate_qn: crate_qn.into(),
-            });
-            if let Some(block) = &method.default {
-                function_index::register(
-                    context,
-                    Registration {
-                        id: method_id,
-                        qn: method_qn,
-                        module_qn: module,
-                        crate_qn,
-                        source_path: &source.relative,
-                        signature: &method.sig,
-                        body: FunctionBody::Block(block.clone()),
-                        self_type: Some("Self".into()),
-                        trait_path: Some(qn.clone()),
-                    },
-                );
-            }
         }
     }
 }
 
 pub(crate) fn macro_decl(
     context: &mut Context,
-    item: &syn::ItemMacro,
+    item: Ast<'_>,
+    statement: Ast<'_>,
     owner: &str,
     module: &str,
     source: &SourceFile,
 ) {
-    let Some(ident) = &item.ident else {
-        if normalized_tokens(&item.mac.path) == "thread_local"
-            && let Ok(file) = syn::parse2::<syn::File>(item.mac.tokens.clone())
+    let span = item_span(statement);
+    let Some(name) = item.field("name") else {
+        if item
+            .field("macro")
+            .is_some_and(|path| path.normalized() == "thread_local")
+            && let Some(tokens) = item.children().find(|node| node.kind() == "token_tree")
         {
-            for nested in file.items {
-                if let syn::Item::Static(value) = nested {
-                    value_type(context, &value.ident, &value.ty, owner, module, source);
+            let range = tokens.range();
+            if range.len() >= 2
+                && let Ok(parsed) = source.syntax.parse_range(range.start + 1..range.end - 1)
+            {
+                for nested in parsed
+                    .root()
+                    .children()
+                    .filter(|node| node.kind() == "static_item")
+                {
+                    value_type(context, nested, owner, module, source);
                 }
             }
         }
         context.facts.add_unresolved(
             owner,
             "defines",
-            &item.to_token_stream().to_string(),
+            &item_expression(statement),
             "generated-target",
-            span_value(item.span(), &source.relative),
+            span_value(span, &source.relative),
         );
         return;
     };
-    let name = ident.to_string();
+    let name = name.text();
     let qn = format!("{module}::{name}");
-    let id = add_node(
-        context,
-        "function",
-        &qn,
-        &name,
-        source,
-        item.span(),
-        "macro",
-    );
+    let id = add_node(context, "function", &qn, name, source, span, "macro");
     context.macros.insert(qn, id.clone());
-    crate::adapters::rust::relationships::define_and_contain(
-        context,
-        owner,
-        &id,
-        item.span(),
-        &source.relative,
-    );
+    define_and_contain(context, owner, &id, span, &source.relative);
 }

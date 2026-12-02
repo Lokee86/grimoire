@@ -1,25 +1,26 @@
-use crate::adapters::rust::declarations::add_node;
-use crate::adapters::rust::function_index::{self, Registration};
-use crate::adapters::rust::model::{Context, FunctionBody, MethodInfo, PendingImpl, SourceFile};
-use crate::adapters::rust::paths::span_value;
-use crate::adapters::rust::resolve;
-use crate::adapters::rust::syntax::{normalized_tokens, self_type_name};
-use syn::spanned::Spanned;
+use super::ast::{Ast, NodeRef};
+use super::declarations::{add_node, item_span};
+use super::function_index::{self, Registration};
+use super::model::{Context, FunctionInfo, MethodInfo, PendingImpl, SourceFile};
+use super::paths::span_value;
+use super::relationships::define_and_contain;
+use super::resolve;
+use super::syntax::{normalized_tokens, self_type_name};
 
 pub(crate) fn process(
     context: &mut Context,
-    item: &syn::ItemImpl,
+    item: Ast<'_>,
     owner: &str,
     module: &str,
     crate_qn: &str,
     source: &SourceFile,
 ) {
-    let self_type = crate::adapters::rust::syntax::type_tokens(&item.self_ty);
-    let type_name = self_type_name(&item.self_ty);
-    let trait_path = item
-        .trait_
-        .as_ref()
-        .map(|(_, path, _)| normalized_tokens(path));
+    let Some(implemented_type) = item.field("type") else {
+        return;
+    };
+    let self_type = implemented_type.spaced();
+    let type_name = self_type_name(implemented_type);
+    let trait_path = item.field("trait").map(normalized_tokens);
     if let Some(trait_path) = &trait_path {
         context.pending_impls.push(PendingImpl {
             owner_id: owner.into(),
@@ -28,66 +29,61 @@ pub(crate) fn process(
             module_qn: module.into(),
             crate_qn: crate_qn.into(),
             expression: format!("impl {trait_path} for {self_type}"),
-            span: span_value(item.span(), &source.relative),
+            span: span_value(item_span(item), &source.relative),
+            item: NodeRef::new(&source.syntax, item),
         });
     }
     let suffix = trait_path
-        .as_deref()
+        .as_ref()
         .map(|value| format!("::{value}"))
         .unwrap_or_default();
-    for impl_item in &item.items {
-        if let syn::ImplItem::Fn(method) = impl_item {
-            let name = method.sig.ident.to_string();
-            let qn = format!("{module}::{type_name}{suffix}::{name}");
-            let id = add_node(
-                context,
-                "method",
-                &qn,
-                &name,
-                source,
-                method.span(),
-                "impl-method",
-            );
-            context.symbols.insert(qn.clone(), id.clone());
-            context.function_qn_by_id.insert(id.clone(), qn.clone());
-            crate::adapters::rust::relationships::define_and_contain(
-                context,
-                owner,
-                &id,
-                method.span(),
-                &source.relative,
-            );
-            context.methods.push(MethodInfo {
-                id: id.clone(),
-                self_type: self_type.clone(),
-                trait_path: trait_path.clone(),
-                name,
-                module_qn: module.into(),
-                crate_qn: crate_qn.into(),
-            });
-            function_index::register(
-                context,
-                Registration {
-                    id,
-                    qn,
-                    module_qn: module,
-                    crate_qn,
-                    source_path: &source.relative,
-                    signature: &method.sig,
-                    body: FunctionBody::Block(method.block.clone()),
-                    self_type: Some(self_type.clone()),
-                    trait_path: trait_path.clone(),
-                },
-            );
+    for method in item.field("body").into_iter().flat_map(Ast::children) {
+        if method.kind() != "function_item" {
+            continue;
         }
+        let (Some(name), Some(body)) = (method.field("name"), method.field("body")) else {
+            continue;
+        };
+        let name = name.text().to_owned();
+        let qn = format!("{module}::{type_name}{suffix}::{name}");
+        let span = item_span(method);
+        let id = add_node(context, "method", &qn, &name, source, span, "impl-method");
+        context.symbols.insert(qn.clone(), id.clone());
+        context.function_qn_by_id.insert(id.clone(), qn.clone());
+        define_and_contain(context, owner, &id, span, &source.relative);
+        context.methods.push(MethodInfo {
+            id: id.clone(),
+            self_type: self_type.clone(),
+            trait_path: trait_path.clone(),
+            name,
+            module_qn: module.into(),
+            crate_qn: crate_qn.into(),
+            declaration: NodeRef::new(&source.syntax, method),
+        });
+        function_index::register(
+            context,
+            Registration {
+                id,
+                qn,
+                module_qn: module,
+                crate_qn,
+                source_path: &source.relative,
+                signature: method,
+                body: NodeRef::new(&source.syntax, body),
+                self_type: Some(self_type.clone()),
+                trait_path: trait_path.clone(),
+            },
+        );
     }
 }
 
 pub(crate) fn finalize(context: &mut Context) {
-    let methods = context.methods.clone();
-    for method in methods {
-        let Some(function) = context.functions.get(&method.id).cloned().or_else(|| {
-            Some(crate::adapters::rust::model::FunctionInfo {
+    for method in std::mem::take(&mut context.methods) {
+        let function = context
+            .functions
+            .get(&method.id)
+            .cloned()
+            .unwrap_or_else(|| FunctionInfo {
                 id: method.id.clone(),
                 qn: context
                     .function_qn_by_id
@@ -97,16 +93,13 @@ pub(crate) fn finalize(context: &mut Context) {
                 module_qn: method.module_qn.clone(),
                 crate_qn: method.crate_qn.clone(),
                 source_path: String::new(),
-                body: FunctionBody::Expr(syn::parse_quote!(())),
+                body: method.declaration,
                 parameters: Vec::new(),
                 return_type: None,
                 self_type: Some(method.self_type.clone()),
                 trait_path: method.trait_path.clone(),
                 generic_bounds: Default::default(),
-            })
-        }) else {
-            continue;
-        };
+            });
         let type_ids = resolve::resolve_type_ids(context, &method.self_type, &function);
         let trait_ids = method
             .trait_path
@@ -158,15 +151,15 @@ pub(crate) fn finalize(context: &mut Context) {
         values.sort();
         values.dedup();
     }
-    let implementations = context.pending_impls.clone();
+    let implementations = std::mem::take(&mut context.pending_impls);
     for item in implementations {
-        let function = crate::adapters::rust::model::FunctionInfo {
+        let function = FunctionInfo {
             id: String::new(),
             qn: String::new(),
             module_qn: item.module_qn.clone(),
             crate_qn: item.crate_qn.clone(),
             source_path: String::new(),
-            body: FunctionBody::Expr(syn::parse_quote!(())),
+            body: item.item,
             parameters: Vec::new(),
             return_type: None,
             self_type: Some(item.self_type.clone()),

@@ -1,38 +1,197 @@
+use super::ast::{Ast, ParsedSource};
 use crate::adapters::rust::model::{Context, FunctionInfo, ValueSet};
 use crate::adapters::rust::resolve::{
     clean_path, resolve_qns, resolve_trait_ids, resolve_type_ids,
 };
-use crate::adapters::rust::syntax::normalized_tokens;
-use syn::{GenericArgument, PathArguments, Type, TypeParamBound};
+use std::collections::BTreeSet;
 
-pub(crate) fn value_from_type(context: &Context, text: &str, function: &FunctionInfo) -> ValueSet {
-    let Ok(value) = syn::parse_str::<Type>(text) else {
-        return ValueSet {
-            unknown: true,
-            ..ValueSet::default()
-        };
+#[derive(Clone)]
+pub(crate) enum TypeShape {
+    Unknown,
+    Builtin,
+    Callable,
+    Reference(Box<TypeShape>),
+    Container(Box<TypeShape>),
+    Pointer(Box<TypeShape>),
+    Tuple(Vec<TypeShape>),
+    Bounds(Vec<String>),
+    Path(String, Vec<TypeShape>),
+}
+fn lower(node: Ast<'_>) -> TypeShape {
+    match node.kind() {
+        "reference_type" | "parenthesized_type" => node
+            .field("type")
+            .or_else(|| node.children().next())
+            .map(|n| TypeShape::Reference(Box::new(lower(n))))
+            .unwrap_or(TypeShape::Unknown),
+        "array_type" => node
+            .field("element")
+            .map(|n| TypeShape::Container(Box::new(lower(n))))
+            .unwrap_or(TypeShape::Unknown),
+        "pointer_type" => node
+            .field("type")
+            .map(|n| TypeShape::Pointer(Box::new(lower(n))))
+            .unwrap_or(TypeShape::Unknown),
+        "tuple_type" if !node.tokens().any(|token| token.text() == ",") => node
+            .children()
+            .next()
+            .map(|n| TypeShape::Reference(Box::new(lower(n))))
+            .unwrap_or(TypeShape::Unknown),
+        "tuple_type" | "unit_type" => TypeShape::Tuple(node.children().map(lower).collect()),
+        "function_type" if node.field("trait").is_none() => TypeShape::Callable,
+        "never_type" => TypeShape::Builtin,
+        "abstract_type" | "dynamic_type" | "bounded_type" => {
+            fn bounds(node: Ast<'_>, out: &mut Vec<String>) {
+                match node.kind() {
+                    "abstract_type" | "dynamic_type" => {
+                        if let Some(t) = node.field("trait") {
+                            bounds(t, out);
+                        }
+                    }
+                    "bounded_type" => {
+                        for c in node.children() {
+                            bounds(c, out);
+                        }
+                    }
+                    "lifetime" | "removed_trait_bound" => {}
+                    _ => out.push(node.normalized()),
+                }
+            }
+            let mut values = Vec::new();
+            bounds(node, &mut values);
+            TypeShape::Bounds(values)
+        }
+        "generic_type"
+        | "type_identifier"
+        | "scoped_type_identifier"
+        | "primitive_type"
+        | "identifier"
+        | "scoped_identifier" => {
+            let mut args = Vec::new();
+            fn collect_args(node: Ast<'_>, out: &mut Vec<TypeShape>) {
+                if node.kind() == "type_arguments" {
+                    for c in node.children() {
+                        if !matches!(
+                            c.kind(),
+                            "lifetime"
+                                | "type_binding"
+                                | "trait_bounds"
+                                | "block"
+                                | "integer_literal"
+                                | "boolean_literal"
+                                | "char_literal"
+                                | "string_literal"
+                        ) {
+                            out.push(lower(c));
+                        }
+                    }
+                } else {
+                    for c in node.children() {
+                        collect_args(c, out);
+                    }
+                }
+            }
+            collect_args(node, &mut args);
+            TypeShape::Path(node.normalized(), args)
+        }
+        _ => TypeShape::Unknown,
+    }
+}
+fn parse_type(text: &str) -> TypeShape {
+    let source = format!("type __Lexicon = {text};");
+    let mut parser = tree_sitter::Parser::new();
+    if parser
+        .set_language(&tree_sitter_rust::LANGUAGE.into())
+        .is_err()
+    {
+        return TypeShape::Unknown;
+    }
+    let Some(tree) = parser.parse(&source, None) else {
+        return TypeShape::Unknown;
     };
-    value_from_syn_type(context, &value, function)
+    if tree.root_node().has_error() {
+        return TypeShape::Unknown;
+    }
+    let parsed = ParsedSource::new(source, tree);
+    lower_type_item(parsed.root())
+}
+fn lower_type_item(root: Ast<'_>) -> TypeShape {
+    root.children()
+        .next()
+        .and_then(|n| n.field("type"))
+        .map(lower)
+        .unwrap_or(TypeShape::Unknown)
 }
 
-fn value_from_syn_type(context: &Context, value: &Type, function: &FunctionInfo) -> ValueSet {
+pub(crate) fn value_from_type(context: &Context, text: &str, function: &FunctionInfo) -> ValueSet {
+    value_from_type_inner(context, text, function, &mut BTreeSet::new())
+}
+fn value_from_type_inner(
+    context: &Context,
+    text: &str,
+    function: &FunctionInfo,
+    aliases: &mut BTreeSet<String>,
+) -> ValueSet {
+    let shape = {
+        let cached = context
+            .type_shapes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cached.get(text).cloned()
+    };
+    let shape = shape.unwrap_or_else(|| {
+        let value = parse_type(text);
+        context
+            .type_shapes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(text.to_owned(), value.clone());
+        value
+    });
+    value_from_shape(context, &shape, function, aliases)
+}
+fn value_from_shape(
+    context: &Context,
+    value: &TypeShape,
+    function: &FunctionInfo,
+    aliases: &mut BTreeSet<String>,
+) -> ValueSet {
     match value {
-        Type::Reference(value) => value_from_syn_type(context, &value.elem, function),
-        Type::Paren(value) => value_from_syn_type(context, &value.elem, function),
-        Type::Group(value) => value_from_syn_type(context, &value.elem, function),
-        Type::Slice(value) => contained_value(context, &value.elem, function),
-        Type::Array(value) => contained_value(context, &value.elem, function),
-        Type::Tuple(value) => {
+        TypeShape::Unknown => ValueSet {
+            unknown: true,
+            ..Default::default()
+        },
+        TypeShape::Builtin => ValueSet {
+            builtin: true,
+            ..Default::default()
+        },
+        TypeShape::Callable => ValueSet {
+            dynamic_callable: true,
+            unknown: true,
+            ..Default::default()
+        },
+        TypeShape::Reference(inner) => value_from_shape(context, inner, function, aliases),
+        TypeShape::Container(inner) | TypeShape::Pointer(inner) => {
+            let inner = value_from_shape(context, inner, function, aliases);
+            ValueSet {
+                contained_types: inner.types.union(&inner.contained_types).cloned().collect(),
+                dynamic_callable: matches!(value, TypeShape::Container(_))
+                    && inner.dynamic_callable,
+                contained_values: vec![inner],
+                builtin: true,
+                ..Default::default()
+            }
+        }
+        TypeShape::Tuple(items) => {
             let mut result = ValueSet {
                 builtin: true,
-                ..ValueSet::default()
+                ..Default::default()
             };
-            for item in &value.elems {
-                let inner = value_from_syn_type(context, item, function);
-                result.contained_types.extend(inner.types.iter().cloned());
+            for item in items {
+                let inner = value_from_shape(context, item, function, aliases);
                 result
                     .contained_types
-                    .extend(inner.contained_types.iter().cloned());
+                    .extend(inner.types.iter().chain(&inner.contained_types).cloned());
                 result.callables.extend(inner.callables.iter().cloned());
                 result.dynamic_callable |= inner.dynamic_callable;
                 result.external |= inner.external;
@@ -40,32 +199,22 @@ fn value_from_syn_type(context: &Context, value: &Type, function: &FunctionInfo)
             }
             result
         }
-        Type::BareFn(_) => ValueSet {
-            dynamic_callable: true,
-            unknown: true,
-            ..ValueSet::default()
-        },
-        Type::Ptr(value) => {
-            let inner = value_from_syn_type(context, &value.elem, function);
-            ValueSet {
-                contained_types: inner.types.union(&inner.contained_types).cloned().collect(),
-                contained_values: vec![inner],
-                builtin: true,
-                ..ValueSet::default()
+        TypeShape::Bounds(bounds) => {
+            let mut result = ValueSet::default();
+            for bound in bounds {
+                result
+                    .traits
+                    .extend(resolve_trait_ids(context, bound, function));
+                result.dynamic_callable |= bound.contains("Fn");
             }
+            result.unknown = result.traits.is_empty();
+            result
         }
-        Type::Never(_) => ValueSet {
-            builtin: true,
-            ..ValueSet::default()
-        },
-        Type::TraitObject(value) => value_from_bounds(context, &value.bounds, function),
-        Type::ImplTrait(value) => value_from_bounds(context, &value.bounds, function),
-        Type::Path(path) => {
-            let text = normalized_tokens(&path.path);
-            if let Some(bounds) = function.generic_bounds.get(&text) {
+        TypeShape::Path(text, args) => {
+            if let Some(bounds) = function.generic_bounds.get(text) {
                 let mut result = ValueSet {
                     dynamic_callable: bounds.iter().any(|b| b.contains("Fn")),
-                    ..ValueSet::default()
+                    ..Default::default()
                 };
                 for bound in bounds {
                     result
@@ -78,71 +227,43 @@ fn value_from_syn_type(context: &Context, value: &Type, function: &FunctionInfo)
             let mut result = ValueSet::default();
             result
                 .types
-                .extend(resolve_type_ids(context, &text, function));
-            for segment in &path.path.segments {
-                if let PathArguments::AngleBracketed(arguments) = &segment.arguments {
-                    for argument in &arguments.args {
-                        if let GenericArgument::Type(inner) = argument {
-                            let inner = value_from_syn_type(context, inner, function);
-                            result.contained_types.extend(inner.types.iter().cloned());
-                            result
-                                .contained_types
-                                .extend(inner.contained_types.iter().cloned());
-                            result.callables.extend(inner.callables.iter().cloned());
-                            result.dynamic_callable |= inner.dynamic_callable;
-                            result.contained_values.push(inner);
-                        }
-                    }
-                }
+                .extend(resolve_type_ids(context, text, function));
+            for arg in args {
+                let inner = value_from_shape(context, arg, function, aliases);
+                result
+                    .contained_types
+                    .extend(inner.types.iter().chain(&inner.contained_types).cloned());
+                result.callables.extend(inner.callables.iter().cloned());
+                result.dynamic_callable |= inner.dynamic_callable;
+                result.contained_values.push(inner);
             }
             if result.types.is_empty() {
-                if let Some(alias_qn) = resolve_qns(context, &text, function)
+                if let Some(qn) = resolve_qns(context, text, function)
                     .into_iter()
                     .find(|qn| context.type_aliases.contains_key(qn))
                 {
-                    return value_from_type(context, &context.type_aliases[&alias_qn], function);
+                    if !aliases.insert(qn.clone()) {
+                        return ValueSet {
+                            unknown: true,
+                            ..Default::default()
+                        };
+                    }
+                    let value = value_from_type_inner(
+                        context,
+                        &context.type_aliases[&qn],
+                        function,
+                        aliases,
+                    );
+                    aliases.remove(&qn);
+                    return value;
                 }
-                result.builtin = is_builtin_path(context, &text, function);
-                result.external = !result.builtin && is_external_path(context, &text, function);
+                result.builtin = is_builtin_path(context, text, function);
+                result.external = !result.builtin && is_external_path(context, text, function);
                 result.unknown = !result.builtin && !result.external;
             }
             result
         }
-        _ => ValueSet {
-            unknown: true,
-            ..ValueSet::default()
-        },
     }
-}
-
-fn contained_value(context: &Context, value: &Type, function: &FunctionInfo) -> ValueSet {
-    let inner = value_from_syn_type(context, value, function);
-    ValueSet {
-        contained_types: inner.types.union(&inner.contained_types).cloned().collect(),
-        dynamic_callable: inner.dynamic_callable,
-        contained_values: vec![inner],
-        builtin: true,
-        ..ValueSet::default()
-    }
-}
-
-fn value_from_bounds(
-    context: &Context,
-    bounds: &syn::punctuated::Punctuated<TypeParamBound, syn::Token![+]>,
-    function: &FunctionInfo,
-) -> ValueSet {
-    let mut result = ValueSet::default();
-    for bound in bounds {
-        if let TypeParamBound::Trait(bound) = bound {
-            let text = normalized_tokens(&bound.path);
-            result
-                .traits
-                .extend(resolve_trait_ids(context, &text, function));
-            result.dynamic_callable |= text.contains("Fn");
-        }
-    }
-    result.unknown = result.traits.is_empty();
-    result
 }
 
 pub(crate) fn is_builtin_path(context: &Context, raw: &str, function: &FunctionInfo) -> bool {
