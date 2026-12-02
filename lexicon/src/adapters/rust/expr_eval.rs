@@ -1,103 +1,86 @@
-use crate::adapters::rust::call_model::CallEvent;
-use crate::adapters::rust::call_resolution;
-use crate::adapters::rust::flow::Analyzer;
-use crate::adapters::rust::model::ValueSet;
-use crate::adapters::rust::paths::span_value;
-use crate::adapters::rust::resolve;
-use crate::adapters::rust::syntax::type_tokens;
-use quote::ToTokens;
-use syn::spanned::Spanned;
+use super::ast::Ast;
+use super::flow::Analyzer;
+use super::model::ValueSet;
+use super::{call_resolution, expr_calls, expr_values, resolve};
 
-pub(crate) fn evaluate_statement_macro(analyzer: &mut Analyzer<'_>, value: &syn::StmtMacro) {
-    let resolution =
-        call_resolution::macro_call(analyzer.context, analyzer.function, &value.mac.path);
-    analyzer.result.calls.push(CallEvent {
-        expression: value.to_token_stream().to_string(),
-        span: span_value(value.span(), &analyzer.function.source_path),
-        resolution,
-    });
+pub(crate) fn statement_macro(
+    analyzer: &mut Analyzer<'_>,
+    statement: Ast<'_>,
+    invocation: Ast<'_>,
+) {
+    if analyzer.record_calls
+        && let Some(path) = invocation.field("macro")
+    {
+        let resolution =
+            call_resolution::macro_call(analyzer.context, analyzer.function, &path.normalized());
+        expr_calls::record(analyzer, statement, resolution);
+    }
 }
 
-pub(crate) fn evaluate(analyzer: &mut Analyzer<'_>, expression: &syn::Expr) -> ValueSet {
-    match expression {
-        syn::Expr::Path(value) => crate::adapters::rust::expr_calls::path_value(analyzer, value),
-        syn::Expr::Call(value) => crate::adapters::rust::expr_calls::call(analyzer, value),
-        syn::Expr::MethodCall(value) => {
-            crate::adapters::rust::expr_calls::method_call(analyzer, value)
+pub(crate) fn evaluate(analyzer: &mut Analyzer<'_>, expression: Ast<'_>) -> ValueSet {
+    match expression.kind() {
+        "identifier" | "scoped_identifier" | "generic_function" | "self" => {
+            expr_calls::path_value(analyzer, expression)
         }
-        syn::Expr::Closure(value) => {
-            crate::adapters::rust::expr_calls::closure_value(analyzer, value)
+        "call_expression" => expr_calls::call(analyzer, expression),
+        "closure_expression" => expr_calls::closure_value(analyzer, expression),
+        "block" => analyzer.eval_block(expression),
+        "async_block" | "unsafe_block" | "const_block" | "gen_block" => {
+            analyzer.eval_optional(expression.children().find(|child| child.kind() == "block"))
         }
-        syn::Expr::Block(value) => analyzer.eval_block(&value.block),
-        syn::Expr::Async(value) => analyzer.eval_block(&value.block),
-        syn::Expr::Unsafe(value) => analyzer.eval_block(&value.block),
-        syn::Expr::Const(value) => analyzer.eval_block(&value.block),
-        syn::Expr::Paren(value) => analyzer.eval_expr(&value.expr),
-        syn::Expr::Group(value) => analyzer.eval_expr(&value.expr),
-        syn::Expr::Reference(value) => analyzer.eval_expr(&value.expr),
-        syn::Expr::Try(value) => analyzer.eval_expr(&value.expr),
-        syn::Expr::Await(value) => analyzer.eval_expr(&value.base),
-        syn::Expr::Cast(value) => {
-            analyzer.eval_expr(&value.expr);
-            resolve::value_from_type(analyzer.context, &type_tokens(&value.ty), analyzer.function)
+        "parenthesized_expression" | "try_expression" | "await_expression" | "unary_expression" => {
+            analyzer.eval_optional(expression.children().next())
         }
-        syn::Expr::Struct(value) => crate::adapters::rust::expr_values::structure(analyzer, value),
-        syn::Expr::Field(value) => crate::adapters::rust::expr_values::field(analyzer, value),
-        syn::Expr::Assign(value) => crate::adapters::rust::expr_values::assignment(analyzer, value),
-        syn::Expr::Return(value) => {
-            let result = value
-                .expr
-                .as_ref()
-                .map(|expr| analyzer.eval_expr(expr))
-                .unwrap_or_default();
+        "reference_expression" => analyzer.eval_optional(expression.field("value")),
+        "type_cast_expression" => {
+            analyzer.eval_optional(expression.field("value"));
+            expression
+                .field("type")
+                .map(|ty| {
+                    resolve::value_from_type(analyzer.context, &ty.spaced(), analyzer.function)
+                })
+                .unwrap_or_default()
+        }
+        "struct_expression" => expr_values::structure(analyzer, expression),
+        "field_expression" => expr_values::field(analyzer, expression),
+        "assignment_expression" => expr_values::assignment(analyzer, expression),
+        "return_expression" => {
+            let result = analyzer.eval_optional(expression.children().next());
             analyzer.result.return_value.merge(&result);
             result
         }
-        syn::Expr::If(value) => crate::adapters::rust::expr_values::conditional(analyzer, value),
-        syn::Expr::Match(value) => crate::adapters::rust::expr_values::match_expr(analyzer, value),
-        syn::Expr::Loop(value) => analyzer.eval_block(&value.body),
-        syn::Expr::While(value) => {
-            analyzer.eval_expr(&value.cond);
-            analyzer.eval_block(&value.body)
+        "if_expression" => expr_values::conditional(analyzer, expression),
+        "match_expression" => expr_values::match_expr(analyzer, expression),
+        "loop_expression" => analyzer.eval_optional(expression.field("body")),
+        "while_expression" => {
+            analyzer.eval_optional(expression.field("condition"));
+            analyzer.eval_optional(expression.field("body"))
         }
-        syn::Expr::ForLoop(value) => {
-            let iter = analyzer.eval_expr(&value.expr);
-            let item = iter
-                .contained_values
-                .first()
-                .cloned()
-                .unwrap_or_else(|| iter.clone());
-            analyzer.bind_pattern(&value.pat, &item);
-            analyzer.eval_block(&value.body)
+        "for_expression" => {
+            let iter = analyzer.eval_optional(expression.field("value"));
+            if let Some(pattern) = expression.field("pattern") {
+                analyzer.bind_pattern(pattern, iter.contained_values.first().unwrap_or(&iter));
+            }
+            analyzer.eval_optional(expression.field("body"))
         }
-        syn::Expr::Macro(value) => {
-            crate::adapters::rust::expr_values::macro_call(analyzer, &value.mac.path, expression)
-        }
-        syn::Expr::Unary(value) => analyzer.eval_expr(&value.expr),
-        syn::Expr::Binary(value) => {
-            let mut result = analyzer.eval_expr(&value.left);
-            result.merge(&analyzer.eval_expr(&value.right));
-            if matches!(
-                value.op,
-                syn::BinOp::Eq(_)
-                    | syn::BinOp::Lt(_)
-                    | syn::BinOp::Le(_)
-                    | syn::BinOp::Ne(_)
-                    | syn::BinOp::Ge(_)
-                    | syn::BinOp::Gt(_)
-                    | syn::BinOp::And(_)
-                    | syn::BinOp::Or(_)
-            ) {
-                return ValueSet {
-                    builtin: true,
-                    ..ValueSet::default()
-                };
+        "macro_invocation" => expr_values::macro_call(analyzer, expression),
+        "binary_expression" | "compound_assignment_expr" => {
+            let mut result = analyzer.eval_optional(expression.field("left"));
+            result.merge(&analyzer.eval_optional(expression.field("right")));
+            if expression.field("operator").is_some_and(|operator| {
+                matches!(
+                    operator.kind(),
+                    "==" | "<" | "<=" | "!=" | ">=" | ">" | "&&" | "||"
+                )
+            }) {
+                return builtin();
             }
             result
         }
-        syn::Expr::Index(value) => {
-            let base = analyzer.eval_expr(&value.expr);
-            analyzer.eval_expr(&value.index);
+        "index_expression" => {
+            let mut parts = expression.children();
+            let base = analyzer.eval_optional(parts.next());
+            analyzer.eval_optional(parts.next());
             base.contained_values
                 .first()
                 .cloned()
@@ -109,59 +92,48 @@ pub(crate) fn evaluate(analyzer: &mut Analyzer<'_>, expression: &syn::Expr) -> V
                     ..ValueSet::default()
                 })
         }
-        syn::Expr::Array(value) => {
-            crate::adapters::rust::expr_values::contained(analyzer, value.elems.iter())
-        }
-        syn::Expr::Tuple(value) => {
-            crate::adapters::rust::expr_values::tuple(analyzer, value.elems.iter())
-        }
-        syn::Expr::Repeat(value) => {
-            let item = analyzer.eval_expr(&value.expr);
-            analyzer.eval_expr(&value.len);
-            ValueSet {
-                contained_types: item.types.union(&item.contained_types).cloned().collect(),
-                contained_values: vec![item],
-                builtin: true,
-                ..ValueSet::default()
+        "array_expression" => {
+            if let Some(length) = expression.field("length") {
+                let item = analyzer.eval_optional(expression.children().next());
+                analyzer.eval_expr(length);
+                ValueSet {
+                    contained_types: item.types.union(&item.contained_types).cloned().collect(),
+                    contained_values: vec![item],
+                    ..builtin()
+                }
+            } else {
+                expr_values::contained(analyzer, expression.children())
             }
         }
-        syn::Expr::Let(value) => {
-            let item = analyzer.eval_expr(&value.expr);
-            analyzer.bind_pattern(&value.pat, &item);
-            ValueSet {
-                builtin: true,
-                ..ValueSet::default()
+        "tuple_expression" => expr_values::tuple(analyzer, expression.children()),
+        "let_condition" => {
+            let item = analyzer.eval_optional(expression.field("value"));
+            if let Some(pattern) = expression.field("pattern") {
+                analyzer.bind_pattern(pattern, &item);
             }
+            builtin()
         }
-        syn::Expr::Range(value) => {
-            if let Some(start) = &value.start {
-                analyzer.eval_expr(start);
+        "let_chain" | "range_expression" => {
+            for child in expression.children() {
+                analyzer.eval_expr(child);
             }
-            if let Some(end) = &value.end {
-                analyzer.eval_expr(end);
-            }
-            ValueSet {
-                builtin: true,
-                ..ValueSet::default()
-            }
+            builtin()
         }
-        syn::Expr::Break(value) => value
-            .expr
-            .as_ref()
-            .map(|expr| analyzer.eval_expr(expr))
-            .unwrap_or_default(),
-        syn::Expr::Yield(value) => value
-            .expr
-            .as_ref()
-            .map(|expr| analyzer.eval_expr(expr))
-            .unwrap_or_default(),
-        syn::Expr::Lit(_) | syn::Expr::Infer(_) | syn::Expr::Continue(_) => ValueSet {
-            builtin: true,
-            ..ValueSet::default()
-        },
+        "break_expression" | "yield_expression" => {
+            analyzer.eval_optional(expression.children().find(|child| child.kind() != "label"))
+        }
+        "unit_expression" | "continue_expression" | "_" => builtin(),
+        kind if kind.ends_with("_literal") => builtin(),
         _ => ValueSet {
             unknown: true,
             ..ValueSet::default()
         },
+    }
+}
+
+fn builtin() -> ValueSet {
+    ValueSet {
+        builtin: true,
+        ..ValueSet::default()
     }
 }

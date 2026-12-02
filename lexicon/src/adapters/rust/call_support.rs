@@ -2,17 +2,10 @@ use crate::adapters::rust::call_builtins::node_callable;
 use crate::adapters::rust::call_model::CallResolution;
 use crate::adapters::rust::model::{Context, FunctionInfo, ValueSet};
 use crate::adapters::rust::resolve;
-use crate::adapters::rust::syntax::normalized_tokens;
 use std::collections::BTreeSet;
-use syn::Path;
 
-pub(crate) fn macro_call(
-    context: &Context,
-    function: &FunctionInfo,
-    path: &Path,
-) -> CallResolution {
-    let text = normalized_tokens(path);
-    let targets: BTreeSet<_> = resolve::resolve_qns(context, &text, function)
+pub(crate) fn macro_call(context: &Context, function: &FunctionInfo, text: &str) -> CallResolution {
+    let targets: BTreeSet<_> = resolve::resolve_qns(context, text, function)
         .into_iter()
         .filter_map(|qn| context.macros.get(&qn).cloned())
         .collect();
@@ -26,7 +19,7 @@ pub(crate) fn macro_call(
     let name = text.split("::").last().unwrap_or_default();
     let reason = if crate::adapters::rust::call_builtins::builtin_macro(name) {
         "builtin-target"
-    } else if resolve::is_external_path(context, &text, function) || text.contains("::") {
+    } else if resolve::is_external_path(context, text, function) || text.contains("::") {
         "external-target"
     } else {
         "generated-target"

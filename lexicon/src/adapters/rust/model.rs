@@ -1,14 +1,15 @@
+use super::ast::{NodeRef, ParsedSource};
 use crate::adapters::rust::contract::Facts;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 #[derive(Clone)]
 pub(crate) struct SourceFile {
     pub(crate) path: PathBuf,
     pub(crate) relative: String,
-    pub(crate) content: Vec<u8>,
-    pub(crate) syntax: syn::File,
+    pub(crate) syntax: Arc<ParsedSource>,
 }
 
 #[derive(Clone)]
@@ -17,6 +18,7 @@ pub(crate) struct CrateContext {
     pub(crate) node_id: String,
     pub(crate) root: PathBuf,
     pub(crate) package_root: PathBuf,
+    pub(crate) local_crates: BTreeMap<String, BTreeSet<String>>,
     pub(crate) external_crates: BTreeSet<String>,
 }
 
@@ -84,11 +86,7 @@ fn merge_value_lists(target: &mut Vec<ValueSet>, source: &[ValueSet]) -> bool {
     changed
 }
 
-#[derive(Clone)]
-pub(crate) enum FunctionBody {
-    Block(syn::Block),
-    Expr(syn::Expr),
-}
+pub(crate) type FunctionBody = NodeRef;
 
 #[derive(Clone)]
 pub(crate) struct ParameterInfo {
@@ -114,6 +112,7 @@ pub(crate) struct FunctionInfo {
 
 #[derive(Clone)]
 pub(crate) struct MethodInfo {
+    pub(crate) declaration: NodeRef,
     pub(crate) id: String,
     pub(crate) self_type: String,
     pub(crate) trait_path: Option<String>,
@@ -124,6 +123,7 @@ pub(crate) struct MethodInfo {
 
 #[derive(Clone)]
 pub(crate) struct PendingImpl {
+    pub(crate) item: NodeRef,
     pub(crate) owner_id: String,
     pub(crate) self_type: String,
     pub(crate) trait_path: String,
@@ -138,7 +138,7 @@ pub(crate) struct PendingImport {
     pub(crate) owner_id: String,
     pub(crate) module_qn: String,
     pub(crate) crate_qn: String,
-    pub(crate) item: syn::ItemUse,
+    pub(crate) item: NodeRef,
     pub(crate) expression: String,
     pub(crate) span: Option<Value>,
 }
@@ -157,6 +157,7 @@ pub(crate) struct FieldInfo {
 }
 
 pub(crate) struct Context {
+    pub(crate) workers: usize,
     pub(crate) repo: PathBuf,
     pub(crate) repository: String,
     pub(crate) sources: BTreeMap<PathBuf, SourceFile>,
@@ -164,12 +165,14 @@ pub(crate) struct Context {
     pub(crate) crates: Vec<CrateContext>,
     pub(crate) modules: BTreeMap<String, String>,
     pub(crate) symbols: BTreeMap<String, String>,
+    pub(crate) short_names: BTreeMap<String, BTreeSet<String>>,
     pub(crate) types: BTreeMap<String, String>,
     pub(crate) traits: BTreeMap<String, String>,
     pub(crate) macros: BTreeMap<String, String>,
     pub(crate) constructors: BTreeMap<String, String>,
     pub(crate) constructor_types: BTreeMap<String, String>,
     pub(crate) type_aliases: BTreeMap<String, String>,
+    pub(crate) type_shapes: std::sync::Mutex<BTreeMap<String, super::type_resolution::TypeShape>>,
     pub(crate) value_types: BTreeMap<String, String>,
     pub(crate) type_qn_by_id: BTreeMap<String, String>,
     pub(crate) trait_qn_by_id: BTreeMap<String, String>,

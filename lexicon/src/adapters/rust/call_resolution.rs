@@ -1,3 +1,4 @@
+use super::ast::Ast;
 use crate::adapters::rust::call_builtins::{
     builtin_function, builtin_method, builtin_unknown_method, common_method_return,
     generated_unknown_method,
@@ -6,9 +7,7 @@ use crate::adapters::rust::call_model::CallResolution;
 use crate::adapters::rust::call_support::{callable_targets, from_callable_values};
 use crate::adapters::rust::model::{Context, FunctionInfo, ValueSet};
 use crate::adapters::rust::resolve;
-use crate::adapters::rust::syntax::normalized_tokens;
 use std::collections::BTreeSet;
-use syn::ExprPath;
 
 pub(crate) use crate::adapters::rust::call_support::{
     function_item, macro_call, propagate_arguments, returns_for_targets as target_returns,
@@ -17,11 +16,15 @@ pub(crate) use crate::adapters::rust::call_support::{
 pub(crate) fn path_call(
     context: &Context,
     function: &FunctionInfo,
-    path: &ExprPath,
+    path: Ast<'_>,
+    text: &str,
     callee_value: &ValueSet,
 ) -> CallResolution {
-    if path.qself.is_some() {
-        return qself_call(context, function, path);
+    if let Some(receiver) = path
+        .field("path")
+        .filter(|node| node.kind() == "bracketed_type")
+    {
+        return qself_call(context, function, receiver, path.field("name"));
     }
     if !callee_value.callables.is_empty() {
         return from_callable_values(context, callee_value);
@@ -43,8 +46,7 @@ pub(crate) fn path_call(
             ..CallResolution::default()
         };
     }
-    let text = normalized_tokens(&path.path);
-    let targets = callable_targets(context, function, &text);
+    let targets = callable_targets(context, function, text);
     if !targets.is_empty() {
         let return_value = target_returns(context, &targets);
         return CallResolution {
@@ -54,7 +56,7 @@ pub(crate) fn path_call(
             ..CallResolution::default()
         };
     }
-    if let Some((receiver_path, method)) = split_last(&text) {
+    if let Some((receiver_path, method)) = split_last(text) {
         let receiver = resolve::value_from_type(context, receiver_path, function);
         let mut associated = method_targets(context, function, &receiver, method, false);
         if associated.targets.is_empty() {
@@ -77,14 +79,13 @@ pub(crate) fn path_call(
             return associated;
         }
     }
-    let external_path = resolve::is_external_path(context, &text, function)
+    let external_path = resolve::is_external_path(context, text, function)
         || (text.contains("::")
             && text
                 .split("::")
                 .next()
                 .is_some_and(|root| !matches!(root, "crate" | "self" | "super" | "Self")));
-    let builtin_path =
-        builtin_function(&text) || resolve::is_builtin_path(context, &text, function);
+    let builtin_path = builtin_function(text) || resolve::is_builtin_path(context, text, function);
     let reason = if builtin_path {
         "builtin-target"
     } else if external_path {
@@ -129,32 +130,33 @@ pub(crate) fn method_call(
     resolution
 }
 
-fn qself_call(context: &Context, function: &FunctionInfo, path: &ExprPath) -> CallResolution {
-    let Some(qself) = &path.qself else {
+fn qself_call(
+    context: &Context,
+    function: &FunctionInfo,
+    receiver: Ast<'_>,
+    method: Option<Ast<'_>>,
+) -> CallResolution {
+    let Some(ty) = receiver.children().next() else {
         return CallResolution::default();
     };
-    let self_text = crate::adapters::rust::syntax::type_tokens(&qself.ty);
-    let method = path
-        .path
-        .segments
-        .last()
-        .map(|segment| segment.ident.to_string())
-        .unwrap_or_default();
-    let mut receiver = resolve::value_from_type(context, &self_text, function);
-    if qself.position > 0 {
-        let trait_text = path
-            .path
-            .segments
-            .iter()
-            .take(qself.position)
-            .map(|segment| segment.ident.to_string())
-            .collect::<Vec<_>>()
-            .join("::");
-        receiver
-            .traits
-            .extend(resolve::resolve_trait_ids(context, &trait_text, function));
+    let Some(method) = method else {
+        return CallResolution::default();
+    };
+    let mut receiver = if ty.kind() == "qualified_type" {
+        ty.field("type")
+            .map(|inner| resolve::value_from_type(context, &inner.spaced(), function))
+            .unwrap_or_default()
+    } else {
+        resolve::value_from_type(context, &ty.spaced(), function)
+    };
+    if let Some(trait_node) = ty.field("alias") {
+        receiver.traits.extend(resolve::resolve_trait_ids(
+            context,
+            &trait_node.normalized(),
+            function,
+        ));
     }
-    method_targets(context, function, &receiver, &method, false)
+    method_targets(context, function, &receiver, method.text(), false)
 }
 
 fn method_targets(
@@ -199,13 +201,7 @@ fn method_targets(
         }
     }
     if targets.is_empty() && !receiver_syntax {
-        let trait_ids = resolve::resolve_trait_ids(
-            context,
-            &normalized_tokens(
-                &syn::parse_str::<syn::Path>(name).unwrap_or_else(|_| syn::parse_quote!(Unknown)),
-            ),
-            function,
-        );
+        let trait_ids = resolve::resolve_trait_ids(context, name, function);
         for trait_id in trait_ids {
             if let Some(values) = context.trait_method_index.get(&(trait_id, name.into())) {
                 targets.extend(

@@ -97,7 +97,7 @@ build/
 
 Lexicon CLI receives the requested release version through `LEXICON_VERSION`. Arcana receives it through `ARCANA_RELEASE_VERSION`; standalone CLI builds report `dev` when no Lexicon release version is injected.
 
-After Arcana is built, the workflow creates a minimal temporary snapshot and requires compatible `arcana.query.v1` capability negotiation. A protocol-incompatible Arcana binary therefore fails the build.
+After Arcana is built, the workflow creates a minimal temporary snapshot and requires compatible `arcana.query.v1` capability negotiation. Combined builds also run the built Lexicon on a temporary Rust repository, require a snapshot with a dependency index, and require the built Arcana to sync that snapshot and publish the same snapshot ID.
 
 ## Local migration installation
 

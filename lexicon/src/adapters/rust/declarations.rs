@@ -1,40 +1,62 @@
-use crate::adapters::rust::function_index::{self, Registration};
-use crate::adapters::rust::model::{Context, FieldInfo, FunctionBody, SourceFile};
-use crate::adapters::rust::paths::span_value;
-use crate::adapters::rust::syntax::type_tokens;
-use proc_macro2::Span;
-use serde_json::Value;
 use std::collections::BTreeMap;
-use syn::spanned::Spanned;
+
+use serde_json::Value;
+
+use super::ast::{Ast, NodeRef, Span};
+use super::function_index::{self, Registration};
+use super::model::{Context, FieldInfo, SourceFile};
+use super::paths::span_value;
+use super::relationships::define_and_contain;
+use super::syntax::type_tokens;
 
 pub(crate) fn structure(
     context: &mut Context,
-    item: &syn::ItemStruct,
+    item: Ast<'_>,
     owner: &str,
     module: &str,
     source: &SourceFile,
 ) {
-    let name = item.ident.to_string();
+    let Some(name) = item.field("name") else {
+        return;
+    };
+    let name = name.text();
     let qn = format!("{module}::{name}");
-    let id = add_node(context, "type", &qn, &name, source, item.span(), "struct");
+    let span = item_span(item);
+    let id = add_node(context, "type", &qn, name, source, span, "struct");
     register_type(context, &qn, &id);
-    crate::adapters::rust::relationships::define_and_contain(
-        context,
-        owner,
-        &id,
-        item.span(),
-        &source.relative,
-    );
-    for (index, field) in item.fields.iter().enumerate() {
-        let field_name = field
-            .ident
-            .as_ref()
-            .map(ToString::to_string)
-            .unwrap_or_else(|| index.to_string());
+    define_and_contain(context, owner, &id, span, &source.relative);
+    let Some(body) = item.field("body") else {
+        return;
+    };
+    let tuple = body.kind() == "ordered_field_declaration_list";
+    let mut position = 0;
+    for child in body.children() {
+        let (field_name, field_type, field_span) = if tuple {
+            if matches!(child.kind(), "visibility_modifier" | "attribute_item") {
+                continue;
+            }
+            let name = position.to_string();
+            position += 1;
+            let mut span = child.span();
+            if let Some(visibility) = child
+                .previous_named_sibling()
+                .filter(|node| node.kind() == "visibility_modifier")
+            {
+                span.start = item_span(visibility).start;
+            } else {
+                span = item_span(child);
+            }
+            (name, child, span)
+        } else {
+            let (Some(name), Some(field_type)) = (child.field("name"), child.field("type")) else {
+                continue;
+            };
+            (name.text().into(), field_type, item_span(child))
+        };
         context.fields.insert(
             (qn.clone(), field_name.clone()),
             FieldInfo {
-                type_text: type_tokens(&field.ty),
+                type_text: type_tokens(field_type),
             },
         );
         let field_qn = format!("{qn}::{field_name}");
@@ -44,29 +66,23 @@ pub(crate) fn structure(
             &field_qn,
             &field_name,
             source,
-            field.span(),
+            field_span,
             "field",
         );
         context
             .field_ids
             .insert((qn.clone(), field_name), field_id.clone());
-        crate::adapters::rust::relationships::define_and_contain(
-            context,
-            &id,
-            &field_id,
-            field.span(),
-            &source.relative,
-        );
+        define_and_contain(context, &id, &field_id, field_span, &source.relative);
     }
-    if matches!(item.fields, syn::Fields::Unnamed(_)) {
+    if tuple {
         let constructor_qn = format!("{qn}::constructor");
         let constructor = add_node(
             context,
             "function",
             &constructor_qn,
-            &name,
+            name,
             source,
-            item.span(),
+            span,
             "tuple-struct-constructor",
         );
         context.constructors.insert(qn.clone(), constructor.clone());
@@ -76,134 +92,101 @@ pub(crate) fn structure(
 
 pub(crate) fn enumeration(
     context: &mut Context,
-    item: &syn::ItemEnum,
+    item: Ast<'_>,
     owner: &str,
     module: &str,
     source: &SourceFile,
 ) {
-    let name = item.ident.to_string();
+    let Some(name) = item.field("name") else {
+        return;
+    };
+    let name = name.text();
     let qn = format!("{module}::{name}");
-    let id = add_node(context, "type", &qn, &name, source, item.span(), "enum");
+    let span = item_span(item);
+    let id = add_node(context, "type", &qn, name, source, span, "enum");
     register_type(context, &qn, &id);
-    crate::adapters::rust::relationships::define_and_contain(
-        context,
-        owner,
-        &id,
-        item.span(),
-        &source.relative,
-    );
-    for variant in &item.variants {
-        let variant_name = variant.ident.to_string();
+    define_and_contain(context, owner, &id, span, &source.relative);
+    for variant in item.field("body").into_iter().flat_map(Ast::children) {
+        let Some(variant_name) = variant.field("name") else {
+            continue;
+        };
+        let variant_name = variant_name.text();
         let variant_qn = format!("{qn}::{variant_name}");
+        let span = item_span(variant);
         let variant_id = add_node(
             context,
             "function",
             &variant_qn,
-            &variant_name,
+            variant_name,
             source,
-            variant.span(),
+            span,
             "enum-variant",
         );
         context.constructors.insert(variant_qn, variant_id.clone());
         context
             .constructor_types
             .insert(variant_id.clone(), qn.clone());
-        crate::adapters::rust::relationships::define_and_contain(
-            context,
-            &id,
-            &variant_id,
-            variant.span(),
-            &source.relative,
-        );
+        define_and_contain(context, &id, &variant_id, span, &source.relative);
     }
 }
 
 pub(crate) fn value_type(
     context: &mut Context,
-    name: &syn::Ident,
-    value_type: &syn::Type,
+    item: Ast<'_>,
     owner: &str,
     module: &str,
     source: &SourceFile,
 ) {
-    let name_text = name.to_string();
+    let (Some(name), Some(value_type)) = (item.field("name"), item.field("type")) else {
+        return;
+    };
+    let name_text = name.text();
     let qn = format!("{module}::{name_text}");
+    let span = name.span();
     let id = add_node(
-        context,
-        "constant",
-        &qn,
-        &name_text,
-        source,
-        name.span(),
-        "constant",
+        context, "constant", &qn, name_text, source, span, "constant",
     );
     context.symbols.insert(qn.clone(), id.clone());
-    crate::adapters::rust::relationships::define_and_contain(
-        context,
-        owner,
-        &id,
-        name.span(),
-        &source.relative,
-    );
+    define_and_contain(context, owner, &id, span, &source.relative);
     context.value_types.insert(qn, type_tokens(value_type));
 }
 
 pub(crate) fn alias(
     context: &mut Context,
-    item: &syn::ItemType,
+    item: Ast<'_>,
     owner: &str,
     module: &str,
     source: &SourceFile,
 ) {
-    let name = item.ident.to_string();
+    let (Some(name), Some(value_type)) = (item.field("name"), item.field("type")) else {
+        return;
+    };
+    let name = name.text();
     let qn = format!("{module}::{name}");
-    let id = add_node(
-        context,
-        "type",
-        &qn,
-        &name,
-        source,
-        item.span(),
-        "type-alias",
-    );
+    let span = item_span(item);
+    let id = add_node(context, "type", &qn, name, source, span, "type-alias");
     context.symbols.insert(qn.clone(), id.clone());
-    context.type_aliases.insert(qn, type_tokens(&item.ty));
-    crate::adapters::rust::relationships::define_and_contain(
-        context,
-        owner,
-        &id,
-        item.span(),
-        &source.relative,
-    );
+    context.type_aliases.insert(qn, type_tokens(value_type));
+    define_and_contain(context, owner, &id, span, &source.relative);
 }
 
 pub(crate) fn function(
     context: &mut Context,
-    item: &syn::ItemFn,
+    item: Ast<'_>,
     owner: &str,
     module: &str,
     crate_qn: &str,
     source: &SourceFile,
 ) {
-    let name = item.sig.ident.to_string();
+    let (Some(name), Some(body)) = (item.field("name"), item.field("body")) else {
+        return;
+    };
+    let name = name.text();
     let qn = format!("{module}::{name}");
-    let id = add_node(
-        context,
-        "function",
-        &qn,
-        &name,
-        source,
-        item.span(),
-        "function",
-    );
+    let span = item_span(item);
+    let id = add_node(context, "function", &qn, name, source, span, "function");
     context.symbols.insert(qn.clone(), id.clone());
-    crate::adapters::rust::relationships::define_and_contain(
-        context,
-        owner,
-        &id,
-        item.span(),
-        &source.relative,
-    );
+    define_and_contain(context, owner, &id, span, &source.relative);
     function_index::register(
         context,
         Registration {
@@ -212,8 +195,8 @@ pub(crate) fn function(
             module_qn: module,
             crate_qn,
             source_path: &source.relative,
-            signature: &item.sig,
-            body: FunctionBody::Block((*item.block).clone()),
+            signature: item,
+            body: NodeRef::new(&source.syntax, body),
             self_type: None,
             trait_path: None,
         },
@@ -224,6 +207,57 @@ fn register_type(context: &mut Context, qn: &str, id: &str) {
     context.symbols.insert(qn.into(), id.into());
     context.types.insert(qn.into(), id.into());
     context.type_qn_by_id.insert(id.into(), qn.into());
+}
+
+pub(crate) fn item_span(item: Ast<'_>) -> Span {
+    let mut span = item.span();
+    for node in leading_attributes(item) {
+        span.start = node.span().start;
+    }
+    span
+}
+
+pub(crate) fn item_expression(item: Ast<'_>) -> String {
+    let mut attributes: Vec<_> = leading_attributes(item)
+        .filter_map(|node| match node.kind() {
+            "attribute_item" => Some(node.spaced()),
+            "line_comment" => node
+                .text()
+                .strip_prefix("///")
+                .map(|doc| format!("# [doc = {:?}]", doc.trim_end_matches(['\r', '\n']))),
+            "block_comment" => node
+                .text()
+                .strip_prefix("/**")
+                .and_then(|doc| doc.strip_suffix("*/"))
+                .map(|doc| format!("# [doc = {doc:?}]")),
+            _ => None,
+        })
+        .collect();
+    attributes.reverse();
+    attributes.push(item.spaced());
+    attributes.join(" ")
+}
+
+pub(crate) fn leading_attributes(item: Ast<'_>) -> impl Iterator<Item = Ast<'_>> {
+    std::iter::successors(item.previous_named_sibling(), |node| {
+        node.previous_named_sibling()
+    })
+    .take_while(|node| {
+        matches!(
+            node.kind(),
+            "attribute_item" | "line_comment" | "block_comment"
+        )
+    })
+    .filter(|node| match node.kind() {
+        "attribute_item" => true,
+        "line_comment" => node.text().starts_with("///") && !node.text().starts_with("////"),
+        "block_comment" => {
+            node.text().starts_with("/**")
+                && !node.text().starts_with("/***")
+                && node.text() != "/**/"
+        }
+        _ => false,
+    })
 }
 
 pub(crate) fn add_node(

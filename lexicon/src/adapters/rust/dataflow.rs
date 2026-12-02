@@ -1,10 +1,8 @@
-use crate::adapters::rust::model::{Context, FunctionBody, FunctionInfo};
+use crate::adapters::rust::ast::Ast;
+use crate::adapters::rust::model::{Context, FunctionInfo};
 use crate::adapters::rust::paths::span_value;
 use crate::adapters::rust::resolve;
-use quote::ToTokens;
 use std::collections::BTreeMap;
-use syn::spanned::Spanned;
-use syn::visit::{self, Visit};
 
 pub(crate) fn emit(context: &mut Context) {
     let functions: Vec<FunctionInfo> = context.functions.values().cloned().collect();
@@ -34,9 +32,13 @@ fn emit_function(context: &mut Context, function: &FunctionInfo) {
         context.facts.add_edge(&function.id, &id, "defines", None);
         symbols.insert(parameter.name.clone(), id);
     }
-    for (qualified_name, id) in &context.symbols {
+
+    let module_prefix = format!("{}::", function.module_qn);
+    for (qualified_name, id) in context.symbols.range(module_prefix.clone()..) {
+        if !qualified_name.starts_with(&module_prefix) {
+            break;
+        }
         if context.value_types.contains_key(qualified_name)
-            && qualified_name.starts_with(&format!("{}::", function.module_qn))
             && let Some(name) = qualified_name.rsplit("::").next()
         {
             symbols
@@ -44,6 +46,7 @@ fn emit_function(context: &mut Context, function: &FunctionInfo) {
                 .or_insert_with(|| id.clone());
         }
     }
+
     let self_type = function.self_type.as_deref().and_then(|text| {
         resolve::resolve_type_ids(context, text, function)
             .into_iter()
@@ -55,10 +58,7 @@ fn emit_function(context: &mut Context, function: &FunctionInfo) {
         scopes: vec![symbols],
         self_type,
     };
-    match &function.body {
-        FunctionBody::Block(block) => visitor.visit_block(block),
-        FunctionBody::Expr(expression) => visitor.visit_expr(expression),
-    }
+    visitor.visit(function.body.node());
 }
 
 struct DataflowVisitor<'a> {
@@ -69,7 +69,7 @@ struct DataflowVisitor<'a> {
 }
 
 impl DataflowVisitor<'_> {
-    fn span(&self, node: impl Spanned) -> Option<serde_json::Value> {
+    fn span(&self, node: Ast<'_>) -> Option<serde_json::Value> {
         span_value(node.span(), &self.function.source_path)
     }
 
@@ -80,22 +80,24 @@ impl DataflowVisitor<'_> {
             .find_map(|scope| scope.get(name).cloned())
     }
 
-    fn read(&mut self, id: &str, node: impl Spanned) {
+    fn read(&mut self, id: &str, node: Ast<'_>) {
+        let span = self.span(node);
         self.context
             .facts
-            .add_dataflow_edge(&self.function.id, id, "reads", self.span(node));
+            .add_dataflow_edge(&self.function.id, id, "reads", span);
     }
 
-    fn write(&mut self, id: &str, node: impl Spanned) {
+    fn write(&mut self, id: &str, node: Ast<'_>) {
+        let span = self.span(node);
         self.context
             .facts
-            .add_dataflow_edge(&self.function.id, id, "writes", self.span(node));
+            .add_dataflow_edge(&self.function.id, id, "writes", span);
     }
 
-    fn bind_pattern(&mut self, pattern: &syn::Pat) {
-        match pattern {
-            syn::Pat::Ident(value) => {
-                let name = value.ident.to_string();
+    fn bind_pattern(&mut self, pattern: Ast<'_>) {
+        match pattern.kind() {
+            "identifier" | "shorthand_field_identifier" => {
+                let name = pattern.text().to_string();
                 if name == "_" {
                     return;
                 }
@@ -105,6 +107,19 @@ impl DataflowVisitor<'_> {
                     self.scopes.len(),
                     name
                 );
+                let mut location = pattern.span();
+                if let Some(qualifier) = pattern
+                    .parent()
+                    .filter(|parent| matches!(parent.kind(), "mut_pattern" | "ref_pattern"))
+                    .or_else(|| {
+                        pattern
+                            .previous_named_sibling()
+                            .filter(|node| node.kind() == "mutable_specifier")
+                    })
+                {
+                    location.start = qualifier.span().start;
+                }
+                let span = span_value(location, &self.function.source_path);
                 let id = self.context.facts.add_node(
                     "rust",
                     "variable",
@@ -113,43 +128,73 @@ impl DataflowVisitor<'_> {
                     &self.function.source_path,
                     &qn,
                     None,
-                    self.span(pattern),
+                    span.clone(),
                     BTreeMap::new(),
                 );
                 self.context
                     .facts
-                    .add_edge(&self.function.id, &id, "defines", self.span(pattern));
-                self.scopes.last_mut().unwrap().insert(name, id.clone());
-                self.write(&id, pattern);
-                if let Some((_, subpattern)) = &value.subpat {
-                    self.bind_pattern(subpattern);
+                    .add_edge(&self.function.id, &id, "defines", span.clone());
+                self.context
+                    .facts
+                    .add_dataflow_edge(&self.function.id, &id, "writes", span);
+                self.scopes.last_mut().unwrap().insert(name, id);
+            }
+            "typed_pattern" => {
+                if let Some(inner) = pattern.field("pattern") {
+                    self.bind_pattern(inner);
                 }
             }
-            syn::Pat::Type(value) => self.bind_pattern(&value.pat),
-            syn::Pat::Reference(value) => self.bind_pattern(&value.pat),
-            syn::Pat::Tuple(value) => {
-                for item in &value.elems {
-                    self.bind_pattern(item);
+            "mut_pattern" | "ref_pattern" | "reference_pattern" | "captured_pattern"
+            | "tuple_pattern" | "slice_pattern" => {
+                for child in pattern.children() {
+                    self.bind_pattern(child);
                 }
             }
-            syn::Pat::Struct(value) => {
-                for field in &value.fields {
-                    self.bind_pattern(&field.pat);
+            "tuple_struct_pattern" => {
+                for child in pattern
+                    .children()
+                    .filter(|child| child.field_name() != Some("type"))
+                {
+                    self.bind_pattern(child);
                 }
             }
-            syn::Pat::Slice(value) => {
-                for item in &value.elems {
-                    self.bind_pattern(item);
+            "struct_pattern" => {
+                for field in pattern
+                    .children()
+                    .filter(|child| child.kind() == "field_pattern")
+                {
+                    if let Some(value) = field.field("pattern") {
+                        self.bind_pattern(value);
+                    } else if let Some(name) = field
+                        .field("name")
+                        .filter(|name| name.kind() == "shorthand_field_identifier")
+                    {
+                        self.bind_pattern(name);
+                    }
+                }
+                for rest in pattern
+                    .children()
+                    .filter(|child| child.kind() == "remaining_field_pattern")
+                {
+                    for child in rest.children() {
+                        self.bind_pattern(child);
+                    }
+                }
+            }
+            "or_pattern" => {
+                if let Some(first) = pattern.children().next() {
+                    self.bind_pattern(first);
                 }
             }
             _ => {}
         }
     }
 
-    fn field_type_qn(&self, field: &syn::ExprField) -> Option<String> {
-        let type_id = match field.base.as_ref() {
-            syn::Expr::Path(path) if path.path.segments.len() == 1 => {
-                let name = path.path.segments[0].ident.to_string();
+    fn field_type_qn(&self, field: Ast<'_>) -> Option<String> {
+        let base = field.field("value")?;
+        let type_id = match base.kind() {
+            "identifier" => {
+                let name = base.text();
                 if name == "self" {
                     self.self_type.clone()
                 } else {
@@ -165,97 +210,164 @@ impl DataflowVisitor<'_> {
                         })
                 }
             }
+            "self" => self.self_type.clone(),
             _ => None,
         }?;
         self.context.type_qn_by_id.get(&type_id).cloned()
     }
 
-    fn field_edge(&mut self, field: &syn::ExprField, relation: &str) {
+    fn field_edge(&mut self, field: Ast<'_>, relation: &str) {
         let Some(type_qn) = self.field_type_qn(field) else {
             return;
         };
-        let name = match &field.member {
-            syn::Member::Named(name) => name.to_string(),
-            syn::Member::Unnamed(index) => index.index.to_string(),
+        let Some(member) = field.field("field") else {
+            return;
         };
+        let name = member.text().to_string();
         if let Some(id) = self.context.field_ids.get(&(type_qn, name)).cloned() {
-            self.context.facts.add_dataflow_edge(
-                &self.function.id,
-                &id,
-                relation,
-                self.span(field),
-            );
+            let span = self.span(field);
+            self.context
+                .facts
+                .add_dataflow_edge(&self.function.id, &id, relation, span);
         }
     }
 
-    fn target(&mut self, expression: &syn::Expr, compound: bool) {
-        match expression {
-            syn::Expr::Path(path) if path.path.segments.len() == 1 => {
-                let name = path.path.segments[0].ident.to_string();
-                if let Some(id) = self.resolve(&name) {
+    fn target(&mut self, expression: Ast<'_>, compound: bool) {
+        match expression.kind() {
+            "identifier" | "self" => {
+                if let Some(id) = self.resolve(expression.text()) {
                     if compound {
-                        self.read(&id, path);
+                        self.read(&id, expression);
                     }
-                    self.write(&id, path);
+                    self.write(&id, expression);
                 }
             }
-            syn::Expr::Field(field) => {
-                self.visit_expr(&field.base);
+            "field_expression" => {
+                if let Some(base) = expression.field("value") {
+                    self.visit(base);
+                }
                 if compound {
-                    self.field_edge(field, "reads");
+                    self.field_edge(expression, "reads");
                 }
-                self.field_edge(field, "writes");
+                self.field_edge(expression, "writes");
             }
-            _ => self.visit_expr(expression),
+            _ => self.visit(expression),
         }
     }
-}
 
-impl<'ast> Visit<'ast> for DataflowVisitor<'_> {
-    fn visit_block(&mut self, block: &'ast syn::Block) {
+    fn visit_block(&mut self, block: Ast<'_>) {
         self.scopes.push(BTreeMap::new());
-        for statement in &block.stmts {
-            self.visit_stmt(statement);
+        for statement in block.children() {
+            self.visit(statement);
         }
         self.scopes.pop();
     }
 
-    fn visit_local(&mut self, local: &'ast syn::Local) {
-        if let Some(init) = &local.init {
-            self.visit_expr(&init.expr);
-            if let Some((_, diverge)) = &init.diverge {
-                self.visit_expr(diverge);
-            }
+    fn visit_local(&mut self, local: Ast<'_>) {
+        if let Some(value) = local.field("value") {
+            self.visit(value);
         }
-        self.bind_pattern(&local.pat);
+        if let Some(alternative) = local.field("alternative") {
+            self.visit(alternative);
+        }
+        if let Some(pattern) = local.field("pattern") {
+            self.bind_pattern(pattern);
+        }
     }
 
-    fn visit_expr(&mut self, expression: &'ast syn::Expr) {
-        match expression {
-            syn::Expr::Assign(value) => {
-                self.visit_expr(&value.right);
-                self.target(&value.left, false);
-            }
-            syn::Expr::Binary(value) if is_compound_assign(value) => {
-                self.target(&value.left, true);
-                self.visit_expr(&value.right);
-            }
-            syn::Expr::Field(value) => {
-                self.visit_expr(&value.base);
-                self.field_edge(value, "reads");
-            }
-            syn::Expr::Path(value) if value.path.segments.len() == 1 => {
-                let name = value.path.segments[0].ident.to_string();
-                if let Some(id) = self.resolve(&name) {
-                    self.read(&id, value);
+    fn visit(&mut self, expression: Ast<'_>) {
+        match expression.kind() {
+            "block" => self.visit_block(expression),
+            "let_declaration" => self.visit_local(expression),
+            "assignment_expression" => {
+                if let Some(right) = expression.field("right") {
+                    self.visit(right);
+                }
+                if let Some(left) = expression.field("left") {
+                    self.target(left, false);
                 }
             }
-            _ => visit::visit_expr(self, expression),
+            "compound_assignment_expr" | "compound_assignment_expression" => {
+                if let Some(left) = expression.field("left") {
+                    self.target(left, true);
+                }
+                if let Some(right) = expression.field("right") {
+                    self.visit(right);
+                }
+            }
+            "call_expression" => {
+                if let Some(callee) = expression.field("function") {
+                    let callable = if callee.kind() == "generic_function" {
+                        callee.field("function").unwrap_or(callee)
+                    } else {
+                        callee
+                    };
+                    if callable.kind() == "field_expression" {
+                        if let Some(receiver) = callable.field("value") {
+                            self.visit(receiver);
+                        }
+                    } else {
+                        self.visit(callee);
+                    }
+                }
+                if let Some(arguments) = expression.field("arguments") {
+                    for argument in arguments.children() {
+                        self.visit(argument);
+                    }
+                }
+            }
+            "field_expression" => {
+                if let Some(base) = expression.field("value") {
+                    self.visit(base);
+                }
+                self.field_edge(expression, "reads");
+            }
+            "macro_invocation" | "token_tree" => {}
+            "identifier" | "self" => {
+                if let Some(id) = self.resolve(expression.text()) {
+                    self.read(&id, expression);
+                }
+            }
+            "scoped_identifier" | "scoped_type_identifier" | "type_identifier" => {}
+            "closure_expression" => {
+                if let Some(body) = expression.field("body") {
+                    self.visit(body);
+                }
+            }
+            "match_arm" => {
+                if let Some(guard) = expression
+                    .field("pattern")
+                    .and_then(|pattern| pattern.field("condition"))
+                {
+                    self.visit(guard);
+                }
+                if let Some(value) = expression.field("value") {
+                    self.visit(value);
+                }
+            }
+            "let_condition" => {
+                if let Some(value) = expression.field("value") {
+                    self.visit(value);
+                }
+            }
+            "for_expression" => {
+                if let Some(value) = expression.field("value") {
+                    self.visit(value);
+                }
+                if let Some(body) = expression.field("body") {
+                    self.visit(body);
+                }
+            }
+            "function_item" | "struct_item" | "enum_item" | "trait_item" | "impl_item"
+            | "type_item" | "const_item" | "static_item" => {}
+            _ => {
+                for child in expression.children() {
+                    if matches!(child.field_name(), Some("type" | "pattern" | "parameters")) {
+                        continue;
+                    }
+                    self.visit(child);
+                }
+            }
         }
     }
-}
-
-fn is_compound_assign(value: &syn::ExprBinary) -> bool {
-    let operator = value.op.to_token_stream().to_string();
-    operator.ends_with('=') && operator != "=="
 }

@@ -167,6 +167,7 @@ def build(
         verify_arcana_protocol(output)
 
     if set(selected) == {"lexicon", "arcana"}:
+        verify_lexicon_snapshot_sync(output)
         copy_file(
             ROOT / "skills" / "lexicon-arcana" / "SKILL.md",
             output / "skills" / "lexicon-arcana" / "SKILL.md",
@@ -331,6 +332,44 @@ def verify_arcana_protocol(build_root: Path) -> None:
     missing = sorted(ARCANA_REQUIRED_OPERATIONS - operations)
     if missing:
         raise RuntimeError("Arcana protocol is missing required operations: " + ", ".join(missing))
+
+
+def verify_lexicon_snapshot_sync(build_root: Path) -> None:
+    """Verify that the built pair can publish and sync an indexed Lexicon snapshot."""
+    lexicon = build_root / "bin" / executable_name("lexicon")
+    arcana = build_root / "bin" / executable_name("arcana")
+    with tempfile.TemporaryDirectory(prefix="lexicon-arcana-sync-") as temporary:
+        repo = Path(temporary)
+        lexicon_state = repo / ".lexicon"
+        arcana_state = repo / ".arcana"
+        write_utf8(
+            repo / "Cargo.toml",
+            '[package]\nname = "snapshot_smoke"\nversion = "0.1.0"\nedition = "2024"\n',
+        )
+        write_utf8(repo / "src" / "lib.rs", "pub fn answer() -> u32 { 42 }\n")
+        subprocess.run(
+            [lexicon, "init", "--repo", repo, "--adapters", build_root / "adapters", "--languages", "rust"],
+            cwd=repo,
+            check=True,
+            timeout=60,
+        )
+        snapshot_id = (lexicon_state / "CURRENT").read_text(encoding="utf-8").strip()
+        manifest_path = lexicon_state / "snapshots" / f"{snapshot_id.removeprefix('sha256:')}.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if not any(
+            entry["language"] == "rust" and entry.get("dependency_index_id")
+            for entry in manifest["languages"]
+        ):
+            raise RuntimeError("Lexicon did not publish a Rust dependency index for the sync fixture")
+
+        subprocess.run(
+            [arcana, "sync", "--lexicon", lexicon_state, "--state", arcana_state],
+            cwd=repo,
+            check=True,
+            timeout=60,
+        )
+        if (arcana_state / "CURRENT").read_text(encoding="utf-8").strip() != snapshot_id:
+            raise RuntimeError("Arcana did not publish the current Lexicon snapshot")
 
 
 def test(jobs: int = 1) -> None:
@@ -561,7 +600,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         elif args.command == "smoke":
             from test_workflow import run_smoke
             run_smoke()
-    except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError) as error:
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
         print(f"workflow: {error}", file=sys.stderr)
         return 1
     return 0

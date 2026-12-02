@@ -4,7 +4,7 @@ use crate::adapters::rust::paths::{
     comparable_path, is_excluded, normalize_path, relative_path, source_path_for,
 };
 use anyhow::{Context as AnyhowContext, Result, bail};
-use cargo_metadata::{Metadata, MetadataCommand, Package};
+use cargo_metadata::{Metadata, MetadataCommand, Package, Target};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -30,8 +30,12 @@ pub(crate) fn load_metadata(repo: &Path) -> Result<Vec<Metadata>> {
         if covered_manifests.contains(&comparable_path(&canonical)) {
             continue;
         }
+        #[cfg(windows)]
+        let cargo_manifest = cargo_manifest_path(&manifest);
+        #[cfg(not(windows))]
+        let cargo_manifest = &manifest;
         let metadata = MetadataCommand::new()
-            .manifest_path(&manifest)
+            .manifest_path(cargo_manifest)
             .no_deps()
             .exec()
             .with_context(|| format!("cargo metadata failed for {}", manifest.display()))?;
@@ -43,6 +47,32 @@ pub(crate) fn load_metadata(repo: &Path) -> Result<Vec<Metadata>> {
         projects.push(metadata);
     }
     Ok(projects)
+}
+
+#[cfg(windows)]
+fn cargo_manifest_path(manifest: &Path) -> PathBuf {
+    use std::ffi::OsString;
+    use std::path::{Component, Prefix};
+
+    let mut components = manifest.components();
+    let Some(Component::Prefix(prefix)) = components.next() else {
+        return manifest.to_path_buf();
+    };
+    // Cargo can omit implicit path-dependent members when its manifest path
+    // has a Windows verbatim prefix, even though it can open the file.
+    let mut path = match prefix.kind() {
+        Prefix::VerbatimDisk(letter) => PathBuf::from(format!("{}:", char::from(letter))),
+        Prefix::VerbatimUNC(server, share) => {
+            let mut unc = OsString::from(r"\\");
+            unc.push(server);
+            unc.push(r"\");
+            unc.push(share);
+            PathBuf::from(unc)
+        }
+        _ => return manifest.to_path_buf(),
+    };
+    path.push(components.as_path());
+    path
 }
 
 fn collect_manifests(root: &Path, directory: &Path, output: &mut Vec<PathBuf>) -> Result<()> {
@@ -92,6 +122,12 @@ fn is_analyzable_target_kind(kind: &str) -> bool {
             | "bench"
             | "custom-build"
     )
+}
+
+fn is_importable_library(target: &Target) -> bool {
+    let library_kind =
+        |kind: &String| matches!(kind.as_str(), "lib" | "rlib" | "dylib" | "proc-macro");
+    target.kind.iter().any(library_kind) && target.crate_types.iter().any(library_kind)
 }
 
 pub(crate) fn repository_identity(repo: &Path, metadata: &[Metadata]) -> String {
@@ -165,7 +201,7 @@ pub(crate) fn add_repository_and_files(context: &mut Context) {
                 .unwrap_or(&source.relative),
             &source.relative,
             &source.relative,
-            Some(content_id(&source.content)),
+            Some(content_id(source.syntax.text().as_bytes())),
             None,
             Default::default(),
         );
@@ -189,14 +225,58 @@ pub(crate) fn add_crates(context: &mut Context, metadata: &[Metadata]) {
                 .cmp(right.manifest_path.as_str())
         })
     });
-    for package in packages {
-        let manifest_path = PathBuf::from(package.manifest_path.as_std_path());
-        let package_root = fs::canonicalize(&manifest_path)
-            .unwrap_or_else(|_| manifest_path.clone())
-            .parent()
-            .unwrap_or(Path::new("."))
-            .to_path_buf();
-        let mut targets = package.targets.clone();
+    let packages: Vec<_> = packages
+        .into_iter()
+        .map(|package| {
+            let manifest_path = package.manifest_path.as_std_path();
+            let package_root = fs::canonicalize(manifest_path)
+                .unwrap_or_else(|_| manifest_path.to_path_buf())
+                .parent()
+                .unwrap_or(Path::new("."))
+                .to_path_buf();
+            (package, package_root)
+        })
+        .collect();
+    let mut libraries = BTreeMap::new();
+    for (package, package_root) in &packages {
+        if let Some(target) = package
+            .targets
+            .iter()
+            .find(|target| is_importable_library(target))
+        {
+            let root = target.src_path.as_std_path();
+            let root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+            if source_path_for(context, &root).is_some() {
+                libraries.insert(
+                    package_root.clone(),
+                    (
+                        target.name.clone(),
+                        format!("{}::{}", package.name, target.name),
+                    ),
+                );
+            }
+        }
+    }
+    for (package, package_root) in packages {
+        let mut local_crates = BTreeMap::<String, BTreeSet<String>>::new();
+        let mut external_crates = BTreeSet::new();
+        for dependency in &package.dependencies {
+            let local = dependency.path.as_ref().and_then(|path| {
+                let path = fs::canonicalize(path.as_std_path()).ok()?;
+                libraries.get(&path)
+            });
+            if let Some((target_name, target_qn)) = local {
+                let name = dependency.rename.as_deref().unwrap_or(target_name);
+                local_crates
+                    .entry(name.replace('-', "_"))
+                    .or_default()
+                    .insert(target_qn.clone());
+            } else {
+                let name = dependency.rename.as_deref().unwrap_or(&dependency.name);
+                external_crates.insert(name.replace('-', "_"));
+            }
+        }
+        let mut targets = package.targets;
         targets.sort_by(|left, right| left.name.cmp(&right.name));
         for target in targets {
             if !target
@@ -237,16 +317,6 @@ pub(crate) fn add_crates(context: &mut Context, metadata: &[Metadata]) {
                 attributes,
             );
             context.modules.insert(qn.clone(), node_id.clone());
-            let external_crates = package
-                .dependencies
-                .iter()
-                .map(|dependency| {
-                    dependency
-                        .rename
-                        .clone()
-                        .unwrap_or_else(|| dependency.name.replace('-', "_"))
-                })
-                .collect();
             context
                 .crates
                 .push(crate::adapters::rust::model::CrateContext {
@@ -254,7 +324,8 @@ pub(crate) fn add_crates(context: &mut Context, metadata: &[Metadata]) {
                     node_id,
                     root,
                     package_root: package_root.clone(),
-                    external_crates,
+                    local_crates: local_crates.clone(),
+                    external_crates: external_crates.clone(),
                 });
         }
     }

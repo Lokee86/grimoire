@@ -1,9 +1,14 @@
-use crate::adapters::rust::contract::stable_id;
-use crate::adapters::rust::model::Context;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+
+use super::contract::stable_id;
+use super::items::{self, ModuleScope};
+use super::model::{Context, CrateContext};
+use super::paths::{relative_path, span_value};
 
 pub(crate) fn extract(context: &mut Context) {
     let crates = context.crates.clone();
+    let mut active = HashSet::new();
     for crate_context in &crates {
         if context.sources.contains_key(&crate_context.root) {
             process_file(
@@ -12,13 +17,16 @@ pub(crate) fn extract(context: &mut Context) {
                 &crate_context.node_id,
                 &crate_context.qn,
                 crate_context,
+                true,
+                &mut active,
             );
         }
     }
+    let processed: HashSet<_> = context.processed.iter().map(|(path, _)| path).collect();
     let remaining: Vec<PathBuf> = context
         .sources
         .keys()
-        .filter(|path| !context.processed.iter().any(|(seen, _)| seen == *path))
+        .filter(|path| !processed.contains(path))
         .cloned()
         .collect();
     for path in remaining {
@@ -33,12 +41,14 @@ pub(crate) fn extract(context: &mut Context) {
                 &crate_context.node_id,
                 &crate_context.qn,
                 crate_context,
+                false,
+                &mut active,
             );
         } else {
             context.facts.add_unresolved(
                 &stable_id("rust", "repository", &context.repository),
                 "contains",
-                &path.display().to_string(),
+                &relative_path(&context.repo, &path),
                 "unsupported-form",
                 None,
             );
@@ -52,8 +62,20 @@ pub(crate) fn process_file(
     path: &Path,
     owner: &str,
     module: &str,
-    crate_context: &crate::adapters::rust::model::CrateContext,
+    crate_context: &CrateContext,
+    directory_is_parent: bool,
+    active: &mut HashSet<PathBuf>,
 ) {
+    if active.contains(path) {
+        context.facts.add_unresolved(
+            owner,
+            "contains",
+            &relative_path(&context.repo, path),
+            "unsupported-form",
+            None,
+        );
+        return;
+    }
     if !context
         .processed
         .insert((path.to_path_buf(), module.to_string()))
@@ -64,7 +86,7 @@ pub(crate) fn process_file(
         context.facts.add_unresolved(
             owner,
             "contains",
-            &path.display().to_string(),
+            &relative_path(&context.repo, path),
             "missing-target",
             None,
         );
@@ -72,13 +94,24 @@ pub(crate) fn process_file(
     };
     let file_id = stable_id("rust", "file", &source.relative);
     context.facts.add_edge(owner, &file_id, "contains", None);
-    let items = source.syntax.items.clone();
-    crate::adapters::rust::items::process_items(
+    let root = source.syntax.root();
+    if root.has_error() {
+        context.facts.add_unresolved(
+            &file_id,
+            "contains",
+            "Rust syntax could not be fully parsed",
+            "unsupported-form",
+            span_value(root.span(), &source.relative),
+        );
+    }
+    active.insert(path.to_owned());
+    items::process_items(
         context,
-        &items,
+        root,
         &file_id,
         module,
-        &source,
-        crate_context,
+        &ModuleScope::for_file(&source, crate_context, directory_is_parent),
+        active,
     );
+    active.remove(path);
 }

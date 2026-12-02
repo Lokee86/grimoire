@@ -1,3 +1,4 @@
+mod ast;
 mod call_builtins;
 mod call_model;
 mod call_resolution;
@@ -34,7 +35,7 @@ mod type_resolution;
 
 use crate::{AdapterError, AdapterRequest, Analysis, LanguageAdapter};
 
-pub const ADAPTER_VERSION: &str = "0.5.0";
+pub const ADAPTER_VERSION: &str = "0.6.1";
 
 #[derive(Debug, Default)]
 pub struct RustAdapter;
@@ -49,6 +50,7 @@ impl LanguageAdapter for RustAdapter {
             ADAPTER_VERSION,
             &[
                 ("mod.rs", include_bytes!("mod.rs")),
+                ("ast.rs", include_bytes!("ast.rs")),
                 ("contract.rs", include_bytes!("contract.rs")),
                 ("orchestrator.rs", include_bytes!("orchestrator.rs")),
                 ("call_builtins.rs", include_bytes!("call_builtins.rs")),
@@ -102,17 +104,13 @@ impl LanguageAdapter for RustAdapter {
                 request.language
             )));
         }
-        let changed = (request.mode == crate::AdapterMode::Incremental)
-            .then_some(request.changed_files.as_slice());
-        let removed = (request.mode == crate::AdapterMode::Incremental)
-            .then_some(request.removed_files.as_slice());
         let repository = request.repository.canonicalize().map_err(|error| {
             AdapterError::new(format!(
                 "cannot resolve repository {}: {error}",
                 request.repository.display()
             ))
         })?;
-        orchestrator::analyze(&repository, changed, removed)
+        orchestrator::analyze(&repository, request)
             .map_err(|error| AdapterError::new(error.to_string()))
     }
 }

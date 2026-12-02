@@ -1,5 +1,5 @@
+use super::ast::Span;
 use crate::adapters::rust::model::{Context, SourceFile};
-use proc_macro2::Span;
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

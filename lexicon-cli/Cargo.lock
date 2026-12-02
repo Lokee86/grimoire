@@ -488,19 +488,17 @@ dependencies = [
  "fs2",
  "ignore",
  "notify",
- "proc-macro2",
- "quote",
  "regex",
  "rustpython-parser",
  "serde",
  "serde_json",
  "sha2",
- "syn 2.0.119",
  "toml",
  "tree-sitter",
  "tree-sitter-c",
  "tree-sitter-cpp",
  "tree-sitter-ruby",
+ "tree-sitter-rust",
 ]
 
 [[package]]
@@ -1183,6 +1181,16 @@ name = "tree-sitter-ruby"
 version = "0.23.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "be0484ea4ef6bb9c575b4fdabde7e31340a8d2dbc7d52b321ac83da703249f95"
+dependencies = [
+ "cc",
+ "tree-sitter-language",
+]
+
+[[package]]
+name = "tree-sitter-rust"
+version = "0.23.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a4d64d449ca63e683c562c7743946a646671ca23947b9c925c0cfbe65051a4af"
 dependencies = [
  "cc",
  "tree-sitter-language",

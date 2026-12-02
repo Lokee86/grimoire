@@ -1,9 +1,7 @@
+use super::ast::{Ast, Span};
 use crate::adapters::rust::model::{Context, SourceFile};
 use crate::adapters::rust::paths::{span_start, span_value};
-use proc_macro2::Span;
 use std::collections::{BTreeMap, BTreeSet};
-use syn::spanned::Spanned;
-use syn::visit::{self, Visit};
 
 struct Operation {
     span: Span,
@@ -25,7 +23,7 @@ pub(crate) fn emit(context: &mut Context) {
             proven_spans: &proven_spans,
             operations: Vec::new(),
         };
-        collector.visit_file(&source.syntax);
+        collector.visit(source.syntax.root());
         for operation in collector.operations {
             emit_operation(context, &source, operation);
         }
@@ -111,55 +109,20 @@ impl OutcomeCollector<'_> {
     }
 }
 
-impl<'ast> Visit<'ast> for OutcomeCollector<'_> {
-    fn visit_stmt(&mut self, node: &'ast syn::Stmt) {
-        if let syn::Stmt::Expr(expression, Some(_)) = node {
-            match expression {
-                syn::Expr::Call(call) if self.is_fallible_span(call.span()) => {
-                    self.operations.push(Operation {
-                        span: call.span(),
-                        consumed: false,
-                    });
-                    self.visit_expr(&call.func);
-                    for argument in &call.args {
-                        self.visit_expr(argument);
-                    }
-                    return;
-                }
-                syn::Expr::MethodCall(call) if self.is_fallible_span(call.span()) => {
-                    self.operations.push(Operation {
-                        span: call.span(),
-                        consumed: false,
-                    });
-                    self.visit_expr(&call.receiver);
-                    for argument in &call.args {
-                        self.visit_expr(argument);
-                    }
-                    return;
-                }
-                _ => {}
-            }
-        }
-        visit::visit_stmt(self, node);
-    }
-
-    fn visit_expr_call(&mut self, node: &'ast syn::ExprCall) {
-        if self.is_fallible_span(node.span()) {
+impl OutcomeCollector<'_> {
+    fn visit(&mut self, node: Ast<'_>) {
+        if node.kind() == "call_expression" && self.is_fallible_span(node.span()) {
+            let consumed = !node.parent().is_some_and(|parent| {
+                parent.kind() == "expression_statement"
+                    && parent.tokens().any(|token| token.text() == ";")
+            });
             self.operations.push(Operation {
                 span: node.span(),
-                consumed: true,
+                consumed,
             });
         }
-        visit::visit_expr_call(self, node);
-    }
-
-    fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
-        if self.is_fallible_span(node.span()) {
-            self.operations.push(Operation {
-                span: node.span(),
-                consumed: true,
-            });
+        for child in node.children() {
+            self.visit(child);
         }
-        visit::visit_expr_method_call(self, node);
     }
 }

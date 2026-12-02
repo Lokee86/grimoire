@@ -21,6 +21,9 @@ pub(super) struct LanguageEntry {
     pub(super) analysis_config_id: String,
     #[serde(default)]
     pub(super) shared_object_id: Option<String>,
+    // Lexicon uses this index for incremental scan planning.
+    #[serde(default, rename = "dependency_index_id")]
+    _dependency_index_id: String,
     #[serde(default, deserialize_with = "null_default")]
     pub(super) files: Vec<FileEntry>,
 }
